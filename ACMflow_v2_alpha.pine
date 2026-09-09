@@ -1,0 +1,1391 @@
+// ACMFlow V2 — weighted level clustering reaction map
+// Theory-selected priors; not optimized or validated trading signals.
+// © ACMflow 2026 — Mozilla Public License 2.0
+
+//@version=6
+indicator("ACMFlow V2 Reaction Map", "ACM V2", overlay = true, max_bars_back = 1000, max_boxes_count = 50, max_lines_count = 50, max_labels_count = 20, dynamic_requests = true)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Inputs
+// ─────────────────────────────────────────────────────────────────────────────
+
+const string VERSION = "0.3.3"
+const string GRP_MODE = "Market mode"
+const string GRP_FACTORS = "Level families"
+const string GRP_ENGINE = "Clustering"
+const string GRP_OVERLAYS = "Reference overlays"
+const string GRP_DISPLAY = "Display"
+const string GRP_ALERTS = "Alerts"
+
+string selectedMode = input.string("Auto", "Mode", options = ["Auto", "Equity Index Futures", "Other Futures", "Index ETF", "Large Cap", "Small Cap", "Crypto", "Manual"], group = GRP_MODE)
+bool autoHigherTimeframes = input.bool(true, "Automatic higher timeframes", group = GRP_MODE)
+string manualHtf1 = input.timeframe("60", "Manual HTF 1", group = GRP_MODE)
+string manualHtf2 = input.timeframe("240", "Manual HTF 2", group = GRP_MODE)
+
+bool useHtfStructure = input.bool(true, "HTF structure", group = GRP_FACTORS)
+bool usePriorAuction = input.bool(true, "Prior ranges", group = GRP_FACTORS)
+bool useAnchoredValue = input.bool(true, "Anchored VWAP", group = GRP_FACTORS)
+bool useVolumeProfile = input.bool(true, "HLC3-binned volume profile proxy", group = GRP_FACTORS)
+bool useMovingAverages = input.bool(true, "Moving-average references", group = GRP_FACTORS)
+bool useImbalances = input.bool(true, "Active imbalances", group = GRP_FACTORS)
+bool usePeriodOpens = input.bool(true, "Day / week / month opens", group = GRP_FACTORS)
+bool useOrderClusters = input.bool(true, "Round-number reference", group = GRP_FACTORS)
+int pivotStrength = input.int(3, "Confirmed HTF swing strength", minval = 2, maxval = 10, group = GRP_FACTORS)
+int profileLookback = input.int(150, "Profile lookback", minval = 50, maxval = 500, group = GRP_FACTORS)
+int profileRows = input.int(24, "Profile rows", minval = 12, maxval = 50, group = GRP_FACTORS)
+float profileValueArea = input.float(70.0, "Profile value area (%)", minval = 50.0, maxval = 90.0, step = 5.0, group = GRP_FACTORS) / 100.0
+
+float manualToleranceAtr = input.float(0.18, "Manual cluster tolerance (ATR)", minval = 0.05, maxval = 1.00, step = 0.01, group = GRP_ENGINE)
+float manualZoneSeparationAtr = input.float(0.60, "Manual zone separation (ATR)", minval = 0.20, maxval = 2.00, step = 0.05, group = GRP_ENGINE, tooltip = "Nearby qualified zones form one strength-weighted centroid; proximity never increases its confidence score.")
+int manualMinFamilies = input.int(3, "Manual minimum evidence classes", minval = 2, maxval = 6, group = GRP_ENGINE)
+float manualMinWeight = input.float(12.0, "Manual minimum weight", minval = 5.0, maxval = 30.0, step = 0.5, group = GRP_ENGINE)
+float manualMaxWidthAtr = input.float(0.45, "Manual maximum width (ATR)", minval = 0.10, maxval = 2.00, step = 0.05, group = GRP_ENGINE)
+float manualMaxDistanceAtr = input.float(12.0, "Manual maximum distance (ATR)", minval = 3.0, maxval = 50.0, step = 1.0, group = GRP_ENGINE)
+int manualStaleBars = input.int(200, "Manual unsupported age (bars)", minval = 20, maxval = 1000, group = GRP_ENGINE)
+float manualInvalidationAtr = input.float(0.08, "Manual invalidation buffer (ATR)", minval = 0.01, maxval = 0.50, step = 0.01, group = GRP_ENGINE)
+float manualFvgMinAtr = input.float(0.10, "Manual minimum FVG size (ATR)", minval = 0.02, maxval = 1.00, step = 0.01, group = GRP_ENGINE)
+float structureProminenceAtr = input.float(0.50, "Structure prominence (ATR)", minval = 0.20, maxval = 2.00, step = 0.05, group = GRP_ENGINE)
+float structureBreakAtr = input.float(0.08, "Structure break buffer (ATR)", minval = 0.01, maxval = 0.50, step = 0.01, group = GRP_ENGINE)
+int momentumLookback = input.int(10, "Move health lookback", minval = 5, maxval = 50, group = GRP_ENGINE)
+int magnetMinAgreement = input.int(65, "Minimum magnet agreement", minval = 50, maxval = 90, group = GRP_ENGINE, tooltip = "Theory-selected forward-test prior, not a calibrated probability.")
+
+bool showVwap = input.bool(false, "VWAP", inline = "vwap", group = GRP_OVERLAYS, tooltip = "Display only; does not change reaction-zone scoring.")
+string overlayVwapAnchor = input.string("Session", "Anchor", options = ["Session", "Week", "Month"], inline = "vwap", group = GRP_OVERLAYS)
+bool showEmas = input.bool(false, "EMAs", inline = "ema", group = GRP_OVERLAYS, tooltip = "Display only; does not change reaction-zone scoring.")
+int overlayEmaFastLength = input.int(20, "Fast", minval = 1, maxval = 500, inline = "ema", group = GRP_OVERLAYS)
+int overlayEmaSlowLength = input.int(50, "Slow", minval = 1, maxval = 500, inline = "ema", group = GRP_OVERLAYS)
+bool showSmas = input.bool(false, "SMAs", inline = "sma", group = GRP_OVERLAYS, tooltip = "Display only; does not change reaction-zone scoring.")
+int overlaySmaFastLength = input.int(50, "Fast", minval = 1, maxval = 500, inline = "sma", group = GRP_OVERLAYS)
+int overlaySmaSlowLength = input.int(200, "Slow", minval = 1, maxval = 500, inline = "sma", group = GRP_OVERLAYS)
+bool showBollingerBands = input.bool(false, "Bollinger Bands", inline = "bb", group = GRP_OVERLAYS, tooltip = "Display only; does not change reaction-zone scoring.")
+int overlayBbLength = input.int(20, "Length", minval = 2, maxval = 500, inline = "bb", group = GRP_OVERLAYS)
+float overlayBbDeviation = input.float(2.0, "Deviation", minval = 0.1, maxval = 10.0, step = 0.1, inline = "bb", group = GRP_OVERLAYS)
+
+int maxActiveZones = input.int(10, "Maximum active reaction zones", minval = 3, maxval = 20, group = GRP_ENGINE)
+bool showStatus = input.bool(true, "Status panel", group = GRP_DISPLAY)
+bool enableAlerts = input.bool(true, "Context alerts", group = GRP_ALERTS)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Types and shared helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+const int FAM_HTF_STRUCTURE = 0
+const int FAM_PRIOR_AUCTION = 1
+const int FAM_ANCHORED_VALUE = 2
+const int FAM_PROFILE = 3
+const int FAM_MOVING_AVERAGE = 4
+const int FAM_IMBALANCE = 5
+const int FAM_PERIOD_OPEN = 6
+const int FAM_ORDER_CLUSTER = 7
+const int FAMILY_COUNT = 8
+const int EVID_STRUCTURE = 0
+const int EVID_PRIOR_AUCTION = 1
+const int EVID_VALUE_LOCATION = 2
+const int EVID_IMBALANCE = 3
+const int EVID_PERIOD_REFERENCE = 4
+const int EVID_ROUND_REFERENCE = 5
+const int EVIDENCE_CLASS_COUNT = 6
+const int MAX_ACTIVE_IMBALANCES = 12
+const int MAX_VISIBLE_IMBALANCES_PER_DIRECTION = 2
+const int MAX_ACTIVE_OPENING_GAPS = 8
+const int MAX_VISIBLE_OPENING_GAPS_PER_KIND = 1
+const int MAGNET_BALANCE = 1
+const int MAGNET_LIQUIDITY = 2
+
+type ReactionZone
+    int direction
+    float top
+    float bottom
+    float center
+    int strength
+    int touches
+    int createdBar
+    int lastSupportBar
+    int lastTouchBar
+    bool interacting
+    bool pendingNewAlert
+    float compositeWeight
+    box area
+    line centerLine
+
+type ActiveImbalance
+    float originalTop
+    float originalBottom
+    float residualTop
+    float residualBottom
+    float center
+    int direction
+    int createdBar
+    int lastStateBar
+    bool isInverse
+    float quality
+    box area
+    label tag
+
+type OpeningGap
+    float originalTop
+    float originalBottom
+    float residualTop
+    float residualBottom
+    int direction
+    int createdBar
+    int lastStateBar
+    bool isWeekly
+    box area
+    label tag
+
+type MagnetZone
+    float top
+    float bottom
+    float center
+    int direction
+    int agreement
+    int kind
+    int createdBar
+    box area
+    line centerLine
+    label tag
+
+var array<ReactionZone> zones = array.new<ReactionZone>()
+var array<ActiveImbalance> activeImbalances = array.new<ActiveImbalance>()
+var array<OpeningGap> activeOpeningGaps = array.new<OpeningGap>()
+var MagnetZone activeMagnet = na
+
+f_directionText(int direction) =>
+    direction == 1 ? "demand" : direction == -1 ? "supply" : "neutral"
+
+f_evidenceClass(int family) =>
+    family == FAM_HTF_STRUCTURE ? EVID_STRUCTURE : family == FAM_PRIOR_AUCTION ? EVID_PRIOR_AUCTION : family == FAM_ANCHORED_VALUE or family == FAM_PROFILE or family == FAM_MOVING_AVERAGE ? EVID_VALUE_LOCATION : family == FAM_IMBALANCE ? EVID_IMBALANCE : family == FAM_PERIOD_OPEN ? EVID_PERIOD_REFERENCE : EVID_ROUND_REFERENCE
+
+f_zoneColor(int direction) =>
+    direction == 1 ? color.rgb(47, 139, 132) : direction == -1 ? color.rgb(207, 101, 82) : color.rgb(166, 160, 140)
+
+f_lineWidth(int strength) =>
+    strength >= 80 ? 4 : strength >= 60 ? 3 : 2
+
+f_zoneTransparency(int strength) =>
+    strength >= 80 ? 84 : strength >= 60 ? 88 : 91
+
+f_deleteZone(ReactionZone zone) =>
+    if not na(zone.area)
+        box.delete(zone.area)
+    if not na(zone.centerLine)
+        line.delete(zone.centerLine)
+
+f_deleteImbalance(ActiveImbalance imbalance) =>
+    if not na(imbalance.area)
+        box.delete(imbalance.area)
+    if not na(imbalance.tag)
+        label.delete(imbalance.tag)
+
+f_deleteOpeningGap(OpeningGap gap) =>
+    if not na(gap.area)
+        box.delete(gap.area)
+    if not na(gap.tag)
+        label.delete(gap.tag)
+
+f_deleteMagnet(MagnetZone magnet) =>
+    if not na(magnet.area)
+        box.delete(magnet.area)
+    if not na(magnet.centerLine)
+        line.delete(magnet.centerLine)
+    if not na(magnet.tag)
+        label.delete(magnet.tag)
+
+f_insideReactionZone(float price) =>
+    bool inside = false
+    if not na(price) and array.size(zones) > 0
+        for zoneIndex = 0 to array.size(zones) - 1
+            ReactionZone zone = array.get(zones, zoneIndex)
+            if price >= zone.bottom and price <= zone.top
+                inside := true
+                break
+    inside
+
+f_bandOverlapsReaction(float bandTop, float bandBottom) =>
+    bool overlaps = false
+    if not na(bandTop) and not na(bandBottom) and array.size(zones) > 0
+        for zoneIndex = 0 to array.size(zones) - 1
+            ReactionZone zone = array.get(zones, zoneIndex)
+            if bandTop >= zone.bottom and bandBottom <= zone.top
+                overlaps := true
+                break
+    overlaps
+
+f_addMagnetCandidate(array<float> prices, array<float> legitimacies, array<int> kinds, float price, float legitimacy, int kind, bool eligible) =>
+    if eligible and not na(price)
+        array.push(prices, price)
+        array.push(legitimacies, legitimacy)
+        array.push(kinds, kind)
+
+f_magnetPathClearance(float target, int direction) =>
+    float pathClearance = 15.0
+    bool alignedImbalanceInPath = false
+    if array.size(activeImbalances) > 0
+        for imbalance in activeImbalances
+            bool imbalanceBeforeTarget = direction == 1 ? imbalance.center > close and imbalance.center < target : imbalance.center < close and imbalance.center > target
+            if not imbalance.isInverse and imbalance.direction == direction and imbalanceBeforeTarget
+                alignedImbalanceInPath := true
+                break
+    if alignedImbalanceInPath
+        pathClearance := 20.0
+    if array.size(zones) > 0
+        for zone in zones
+            bool zoneBeforeTarget = direction == 1 ? zone.center > close and zone.center < target : zone.center < close and zone.center > target
+            bool opposingZoneBeforeTarget = zone.direction == -direction and zoneBeforeTarget
+            if opposingZoneBeforeTarget
+                pathClearance := 5.0
+                break
+    pathClearance
+
+f_zoneBandVisible(ReactionZone zone, float currentAtr) =>
+    float distanceAtr = math.abs(close - zone.center) / math.max(currentAtr, syminfo.mintick)
+    zone.strength >= 80 or zone.strength >= 60 and distanceAtr <= 8.0 or zone.strength < 60 and distanceAtr <= 4.0
+
+f_updateVisuals(ReactionZone zone, float currentAtr) =>
+    color zoneColor = f_zoneColor(zone.direction)
+    bool showBand = f_zoneBandVisible(zone, currentAtr)
+    box.set_top(zone.area, zone.top)
+    box.set_bottom(zone.area, zone.bottom)
+    box.set_bgcolor(zone.area, color.new(zoneColor, showBand ? f_zoneTransparency(zone.strength) : 100))
+    box.set_border_color(zone.area, color.new(zoneColor, showBand ? 58 : 100))
+    line.set_y1(zone.centerLine, zone.center)
+    line.set_y2(zone.centerLine, zone.center)
+    line.set_color(zone.centerLine, color.new(zoneColor, 8))
+    line.set_width(zone.centerLine, f_lineWidth(zone.strength))
+
+f_emit(string eventName, ReactionZone zone, string modeName, bool enabled) =>
+    if enabled
+        string payload = '{"indicator":"ACMFlow V2","version":"' + VERSION + '","event":"' + eventName + '","symbol":"' + syminfo.tickerid + '","timeframe":"' + timeframe.period + '","mode":"' + modeName + '","direction":"' + f_directionText(zone.direction) + '","strength":' + str.tostring(zone.strength) + ',"top":' + str.tostring(zone.top, format.mintick) + ',"center":' + str.tostring(zone.center, format.mintick) + ',"bottom":' + str.tostring(zone.bottom, format.mintick) + '}'
+        alert(payload, alert.freq_once_per_bar_close)
+
+f_addLevel(array<float> prices, array<float> weights, array<int> directions, array<int> families, float price, float weight, int direction, int family, float maximumDistance) =>
+    if not na(price) and math.abs(price - close) <= maximumDistance
+        array.push(prices, price)
+        array.push(weights, weight)
+        array.push(directions, direction)
+        array.push(families, family)
+
+f_lastSwingHigh(int strength) =>
+    float pivot = ta.pivothigh(high, strength, strength)
+    ta.valuewhen(not na(pivot), pivot, 0)
+
+f_lastSwingLow(int strength) =>
+    float pivot = ta.pivotlow(low, strength, strength)
+    ta.valuewhen(not na(pivot), pivot, 0)
+
+f_priorSwingHigh(int strength) =>
+    float pivot = ta.pivothigh(high, strength, strength)
+    ta.valuewhen(not na(pivot), pivot, 1)
+
+f_priorSwingLow(int strength) =>
+    float pivot = ta.pivotlow(low, strength, strength)
+    ta.valuewhen(not na(pivot), pivot, 1)
+
+f_niceStep(float value) =>
+    float base = math.pow(10.0, math.floor(math.log10(math.max(value, syminfo.mintick))))
+    float normalized = value / base
+    float multiplier = normalized <= 1.0 ? 1.0 : normalized <= 2.0 ? 2.0 : normalized <= 5.0 ? 5.0 : 10.0
+    math.max(syminfo.mintick, base * multiplier)
+
+f_profile(array<float> bins, int lookback, int rows, float valueAreaFraction) =>
+    float poc = na
+    float vah = na
+    float val = na
+    float rangeHigh = ta.highest(high, lookback)
+    float rangeLow = ta.lowest(low, lookback)
+    float rowHeight = (rangeHigh - rangeLow) / rows
+    if array.size(bins) != rows
+        array.clear(bins)
+        for row = 0 to rows - 1
+            array.push(bins, 0.0)
+    else
+        array.fill(bins, 0.0)
+    if bar_index >= lookback - 1 and rowHeight > 0
+        for i = 0 to lookback - 1
+            float barPrice = hlc3[i]
+            int rowIndex = int(math.floor((barPrice - rangeLow) / rowHeight))
+            rowIndex := math.max(0, math.min(rows - 1, rowIndex))
+            array.set(bins, rowIndex, array.get(bins, rowIndex) + nz(volume[i]))
+        float totalVolume = array.sum(bins)
+        if totalVolume > 0
+            int pocIndex = array.indexof(bins, array.max(bins))
+            int leftIndex = pocIndex
+            int rightIndex = pocIndex
+            float includedVolume = array.get(bins, pocIndex)
+            float targetVolume = totalVolume * valueAreaFraction
+            while includedVolume < targetVolume and (leftIndex > 0 or rightIndex < rows - 1)
+                float leftVolume = leftIndex > 0 ? array.get(bins, leftIndex - 1) : -1.0
+                float rightVolume = rightIndex < rows - 1 ? array.get(bins, rightIndex + 1) : -1.0
+                if rightVolume > leftVolume
+                    rightIndex += 1
+                    includedVolume += rightVolume
+                else
+                    leftIndex -= 1
+                    includedVolume += leftVolume
+            poc := rangeLow + (pocIndex + 0.5) * rowHeight
+            vah := rangeLow + (rightIndex + 1.0) * rowHeight
+            val := rangeLow + leftIndex * rowHeight
+    [poc, vah, val]
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Mode and adaptive timeframe resolution
+// ─────────────────────────────────────────────────────────────────────────────
+
+bool equityIndexFuture = syminfo.root == "ES" or syminfo.root == "MES" or syminfo.root == "NQ" or syminfo.root == "MNQ" or syminfo.root == "RTY" or syminfo.root == "M2K" or syminfo.root == "YM" or syminfo.root == "MYM"
+string autoMode = syminfo.type == "crypto" ? "Crypto" : syminfo.type == "futures" ? (equityIndexFuture ? "Equity Index Futures" : "Other Futures") : syminfo.type == "fund" ? "Index ETF" : syminfo.type == "stock" ? "Large Cap" : "Manual"
+string activeMode = selectedMode == "Auto" ? autoMode : selectedMode
+
+float clusterToleranceAtr = activeMode == "Equity Index Futures" ? 0.18 : activeMode == "Other Futures" ? 0.22 : activeMode == "Index ETF" ? 0.16 : activeMode == "Large Cap" ? 0.18 : activeMode == "Small Cap" ? 0.28 : activeMode == "Crypto" ? 0.24 : manualToleranceAtr
+float zoneSeparationAtr = activeMode == "Equity Index Futures" ? 0.50 : activeMode == "Other Futures" ? 0.60 : activeMode == "Index ETF" ? 0.50 : activeMode == "Large Cap" ? 0.60 : activeMode == "Small Cap" ? 0.80 : activeMode == "Crypto" ? 0.75 : manualZoneSeparationAtr
+int minFamilies = activeMode == "Small Cap" ? 4 : activeMode == "Manual" ? manualMinFamilies : 3
+float minClusterWeight = activeMode == "Equity Index Futures" ? 12.0 : activeMode == "Other Futures" ? 13.0 : activeMode == "Index ETF" ? 11.0 : activeMode == "Large Cap" ? 12.0 : activeMode == "Small Cap" ? 15.0 : activeMode == "Crypto" ? 13.0 : manualMinWeight
+float maxWidthAtr = activeMode == "Equity Index Futures" ? 0.45 : activeMode == "Other Futures" ? 0.50 : activeMode == "Index ETF" ? 0.40 : activeMode == "Large Cap" ? 0.45 : activeMode == "Small Cap" ? 0.65 : activeMode == "Crypto" ? 0.55 : manualMaxWidthAtr
+float maxDistanceAtr = activeMode == "Equity Index Futures" or activeMode == "Other Futures" or activeMode == "Crypto" ? 15.0 : activeMode == "Index ETF" or activeMode == "Large Cap" ? 12.0 : activeMode == "Small Cap" ? 10.0 : manualMaxDistanceAtr
+int staleBars = activeMode == "Equity Index Futures" or activeMode == "Crypto" ? 250 : activeMode == "Other Futures" ? 300 : activeMode == "Index ETF" or activeMode == "Large Cap" ? 200 : activeMode == "Small Cap" ? 100 : manualStaleBars
+float invalidationAtr = activeMode == "Small Cap" ? 0.15 : activeMode == "Crypto" ? 0.10 : activeMode == "Manual" ? manualInvalidationAtr : 0.08
+float fvgMinAtr = activeMode == "Equity Index Futures" ? 0.08 : activeMode == "Other Futures" ? 0.10 : activeMode == "Index ETF" ? 0.08 : activeMode == "Large Cap" ? 0.10 : activeMode == "Small Cap" ? 0.18 : activeMode == "Crypto" ? 0.15 : manualFvgMinAtr
+
+float chartSeconds = nz(timeframe.in_seconds(), 60.0)
+bool intradayContext = chartSeconds < 86400
+bool dailyOrLowerContext = chartSeconds <= 86400
+string autoHtf1 = chartSeconds <= 300 ? "15" : chartSeconds <= 900 ? "60" : chartSeconds <= 3600 ? "240" : chartSeconds <= 14400 ? "D" : chartSeconds <= 86400 ? "W" : chartSeconds <= 604800 ? "M" : "3M"
+string autoHtf2 = chartSeconds <= 300 ? "60" : chartSeconds <= 900 ? "240" : chartSeconds <= 3600 ? "D" : chartSeconds <= 14400 ? "W" : chartSeconds <= 86400 ? "M" : chartSeconds <= 604800 ? "3M" : "12M"
+string htf1 = autoHigherTimeframes ? autoHtf1 : manualHtf1
+string htf2 = autoHigherTimeframes ? autoHtf2 : manualHtf2
+if timeframe.in_seconds(htf1) < chartSeconds or timeframe.in_seconds(htf2) < chartSeconds
+    runtime.error("Manual HTFs must be equal to or higher than the chart timeframe.")
+
+// US cash/overnight auction references are explicit only for supported modes.
+string cashSession = "0930-1600:23456"
+string overnightSession = equityIndexFuture ? "1800-0930:123456" : "0400-0930:23456"
+bool supportsCashAuction = chartSeconds < 86400 and (activeMode == "Equity Index Futures" or activeMode == "Index ETF" or activeMode == "Large Cap" or activeMode == "Small Cap")
+bool inCashSession = supportsCashAuction and not na(time(timeframe.period, cashSession, "America/New_York"))
+bool inOvernightSession = supportsCashAuction and not na(time(timeframe.period, overnightSession, "America/New_York"))
+bool cashSessionStart = inCashSession and not inCashSession[1]
+bool overnightSessionStart = inOvernightSession and not inOvernightSession[1]
+
+var float cashHigh = na
+var float cashLow = na
+var float cashClose = na
+var float cashOpen = na
+var float priorCashHigh = na
+var float priorCashLow = na
+var float priorCashClose = na
+var int cashStartTime = na
+var float initialBalanceHigh = na
+var float initialBalanceLow = na
+var float overnightHigh = na
+var float overnightLow = na
+
+if cashSessionStart
+    priorCashHigh := cashHigh
+    priorCashLow := cashLow
+    priorCashClose := cashClose
+    cashHigh := high
+    cashLow := low
+    cashClose := close
+    cashOpen := open
+    cashStartTime := time
+    initialBalanceHigh := high
+    initialBalanceLow := low
+else if inCashSession
+    cashHigh := math.max(nz(cashHigh, high), high)
+    cashLow := math.min(nz(cashLow, low), low)
+    cashClose := close
+    if time < cashStartTime + 60 * 60 * 1000
+        initialBalanceHigh := math.max(nz(initialBalanceHigh, high), high)
+        initialBalanceLow := math.min(nz(initialBalanceLow, low), low)
+
+if overnightSessionStart
+    overnightHigh := high
+    overnightLow := low
+else if inOvernightSession
+    overnightHigh := math.max(nz(overnightHigh, high), high)
+    overnightLow := math.min(nz(overnightLow, low), low)
+
+bool initialBalanceReady = supportsCashAuction and not na(cashStartTime) and time >= cashStartTime + 60 * 60 * 1000
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Observable price-location levels
+// ─────────────────────────────────────────────────────────────────────────────
+
+float atr = ta.atr(20)
+float maximumDistance = atr * maxDistanceAtr
+float clusterTolerance = math.max(syminfo.mintick * 2.0, atr * clusterToleranceAtr)
+float zoneNeighborhood = math.max(clusterTolerance, atr * zoneSeparationAtr)
+float roundStep = f_niceStep(atr * 2.0)
+float roundBelow = math.floor(close / roundStep) * roundStep
+float roundAbove = roundBelow + roundStep
+
+int exchangeMinute = hour(time, syminfo.timezone) * 60 + minute(time, syminfo.timezone)
+var array<float> participationByMinute = array.new_float(1440, na)
+float intradayParticipationBaseline = array.get(participationByMinute, exchangeMinute)
+float participationBaseline = chartSeconds < 86400 ? intradayParticipationBaseline : ta.sma(volume, 20)
+float timeAdjustedParticipation = not na(participationBaseline) and participationBaseline > 0 ? volume / participationBaseline : 1.0
+if barstate.isconfirmed and chartSeconds < 86400 and volume > 0
+    float updatedParticipation = na(intradayParticipationBaseline) ? volume : intradayParticipationBaseline * 0.90 + volume * 0.10
+    array.set(participationByMinute, exchangeMinute, updatedParticipation)
+
+float normalizedAtr = close > 0 ? atr / close : 0.0
+float volatilityBaseline = ta.sma(normalizedAtr, 100)
+float volatilityRatio = volatilityBaseline > 0 ? normalizedAtr / volatilityBaseline : 1.0
+float turnoverNormalizedMove = volume > 0 and close[1] > 0 ? math.abs(math.log(close / close[1])) / volume : na
+float turnoverMoveBaseline = ta.sma(turnoverNormalizedMove, 100)
+float turnoverMoveRatio = not na(turnoverNormalizedMove) and turnoverMoveBaseline > 0 ? turnoverNormalizedMove / turnoverMoveBaseline : 1.0
+float regimeQuality = volatilityRatio >= 2.0 or turnoverMoveRatio >= 3.0 ? 0.80 : volatilityRatio >= 1.5 or turnoverMoveRatio >= 2.0 ? 0.90 : 1.0
+
+[htf1PrevHigh, htf1PrevLow, htf1SwingHigh, htf1SwingLow, htf1PriorSwingHigh, htf1PriorSwingLow, htf1Ma] = request.security(syminfo.tickerid, htf1, [high[1], low[1], f_lastSwingHigh(pivotStrength)[1], f_lastSwingLow(pivotStrength)[1], f_priorSwingHigh(pivotStrength)[1], f_priorSwingLow(pivotStrength)[1], ta.ema(close, 50)[1]], lookahead = barmerge.lookahead_on)
+[htf2PrevHigh, htf2PrevLow, htf2SwingHigh, htf2SwingLow, htf2PriorSwingHigh, htf2PriorSwingLow, htf2Ma] = request.security(syminfo.tickerid, htf2, [high[1], low[1], f_lastSwingHigh(pivotStrength)[1], f_lastSwingLow(pivotStrength)[1], f_priorSwingHigh(pivotStrength)[1], f_priorSwingLow(pivotStrength)[1], ta.ema(close, 50)[1]], lookahead = barmerge.lookahead_on)
+[prevDayHigh, prevDayLow, prevDayClose] = request.security(syminfo.tickerid, "D", [high[1], low[1], close[1]], lookahead = barmerge.lookahead_on)
+[prevWeekHigh, prevWeekLow, prevWeekClose] = request.security(syminfo.tickerid, "W", [high[1], low[1], close[1]], lookahead = barmerge.lookahead_on)
+[prevMonthHigh, prevMonthLow] = request.security(syminfo.tickerid, "M", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+float htf1Open = ta.valuewhen(timeframe.change(htf1), open, 0)
+float htf2Open = ta.valuewhen(timeframe.change(htf2), open, 0)
+float dayOpen = ta.valuewhen(timeframe.change("D"), open, 0)
+float weekOpen = ta.valuewhen(timeframe.change("W"), open, 0)
+float monthOpen = ta.valuewhen(timeframe.change("M"), open, 0)
+
+float dayVwap = ta.vwap(hlc3, timeframe.change("D"))
+float weekVwap = ta.vwap(hlc3, timeframe.change("W"))
+float monthVwap = ta.vwap(hlc3, timeframe.change("M"))
+float earningsActual = request.earnings(syminfo.tickerid, earnings.actual, gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+bool confirmedEarnings = barstate.isconfirmed and not na(earningsActual)
+bool exceptionalRepricing = barstate.isconfirmed and timeAdjustedParticipation >= 2.5 and math.abs(close - open) >= atr * 1.25
+float eventVwap = ta.vwap(hlc3, confirmedEarnings or exceptionalRepricing)
+float ema20 = ta.ema(close, 20)
+float ema50 = ta.ema(close, 50)
+float sma200 = ta.sma(close, 200)
+var array<float> profileBins = array.new_float(profileRows, 0.0)
+var float profilePoc = na
+var float profileVah = na
+var float profileVal = na
+if barstate.isconfirmed and useVolumeProfile
+    [nextProfilePoc, nextProfileVah, nextProfileVal] = f_profile(profileBins, profileLookback, profileRows, profileValueArea)
+    profilePoc := nextProfilePoc
+    profileVah := nextProfileVah
+    profileVal := nextProfileVal
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Optional reference overlays
+// These are display-only and never enter reaction-zone scoring.
+// ─────────────────────────────────────────────────────────────────────────────
+
+float overlayVwap = overlayVwapAnchor == "Week" ? weekVwap : overlayVwapAnchor == "Month" ? monthVwap : dayVwap
+float overlayEmaFast = ta.ema(close, overlayEmaFastLength)
+float overlayEmaSlow = ta.ema(close, overlayEmaSlowLength)
+float overlaySmaFast = ta.sma(close, overlaySmaFastLength)
+float overlaySmaSlow = ta.sma(close, overlaySmaSlowLength)
+float bbBasis = ta.sma(close, overlayBbLength)
+float bbDeviation = ta.stdev(close, overlayBbLength) * overlayBbDeviation
+float bbUpper = bbBasis + bbDeviation
+float bbLower = bbBasis - bbDeviation
+
+plot(showVwap ? overlayVwap : na, "VWAP", color = color.new(color.rgb(202, 174, 108), 8), linewidth = 2)
+plot(showEmas ? overlayEmaFast : na, "EMA Fast", color = color.new(color.rgb(126, 190, 210), 38), linewidth = 1)
+plot(showEmas ? overlayEmaSlow : na, "EMA Slow", color = color.new(color.rgb(126, 190, 210), 8), linewidth = 2)
+plot(showSmas ? overlaySmaFast : na, "SMA Fast", color = color.new(color.rgb(205, 211, 216), 48), linewidth = 1)
+plot(showSmas ? overlaySmaSlow : na, "SMA Slow", color = color.new(color.rgb(225, 228, 231), 14), linewidth = 2)
+plot(showBollingerBands ? bbUpper : na, "BB Upper", color = color.new(color.rgb(145, 153, 160), 58), linewidth = 1)
+plot(showBollingerBands ? bbLower : na, "BB Lower", color = color.new(color.rgb(145, 153, 160), 58), linewidth = 1)
+
+float minimumGapSize = math.max(syminfo.mintick * 2.0, atr * fvgMinAtr)
+float displacementBody = math.abs(close[1] - open[1])
+float displacementRange = math.max(high[1] - low[1], syminfo.mintick)
+bool displacementQuality = displacementBody >= atr[1] * 0.60 and displacementBody / displacementRange >= 0.60
+bool bullishDisplacement = close[1] > open[1] and displacementQuality
+bool bearishDisplacement = close[1] < open[1] and displacementQuality
+bool newBullImbalance = barstate.isconfirmed and low > high[2] and low - high[2] >= minimumGapSize and bullishDisplacement
+bool newBearImbalance = barstate.isconfirmed and high < low[2] and low[2] - high >= minimumGapSize and bearishDisplacement
+if newBullImbalance
+    float gapQuality = (low - high[2]) / math.max(atr, syminfo.mintick) + displacementBody / displacementRange
+    array.push(activeImbalances, ActiveImbalance.new(low, high[2], low, high[2], math.avg(low, high[2]), 1, bar_index, bar_index, false, gapQuality, na, na))
+if newBearImbalance
+    float gapQuality = (low[2] - high) / math.max(atr, syminfo.mintick) + displacementBody / displacementRange
+    array.push(activeImbalances, ActiveImbalance.new(low[2], high, low[2], high, math.avg(low[2], high), -1, bar_index, bar_index, false, gapQuality, na, na))
+
+float ifvgBuffer = math.max(syminfo.mintick * 2.0, atr * 0.05)
+if barstate.isconfirmed and array.size(activeImbalances) > 0
+    for imbalanceIndex = array.size(activeImbalances) - 1 to 0
+        ActiveImbalance imbalance = array.get(activeImbalances, imbalanceIndex)
+        bool staleImbalance = bar_index - imbalance.createdBar > staleBars
+        bool removeImbalance = staleImbalance
+        if not removeImbalance and bar_index > imbalance.createdBar
+            if imbalance.isInverse
+                bool inverseInvalidated = imbalance.direction == 1 ? close < imbalance.originalBottom - ifvgBuffer : close > imbalance.originalTop + ifvgBuffer
+                removeImbalance := inverseInvalidated
+            else
+                bool convertedToInverse = imbalance.direction == 1 ? close < imbalance.originalBottom - ifvgBuffer : close > imbalance.originalTop + ifvgBuffer
+                if convertedToInverse
+                    imbalance.isInverse := true
+                    imbalance.direction *= -1
+                    imbalance.residualTop := imbalance.originalTop
+                    imbalance.residualBottom := imbalance.originalBottom
+                    imbalance.center := math.avg(imbalance.originalTop, imbalance.originalBottom)
+                    imbalance.createdBar := bar_index
+                    imbalance.lastStateBar := bar_index
+                else if imbalance.direction == 1 and low < imbalance.residualTop
+                    imbalance.residualTop := math.min(imbalance.residualTop, math.max(low, imbalance.originalBottom))
+                    imbalance.center := math.avg(imbalance.residualTop, imbalance.residualBottom)
+                    imbalance.lastStateBar := bar_index
+                    removeImbalance := low <= imbalance.originalBottom
+                else if imbalance.direction == -1 and high > imbalance.residualBottom
+                    imbalance.residualBottom := math.max(imbalance.residualBottom, math.min(high, imbalance.originalTop))
+                    imbalance.center := math.avg(imbalance.residualTop, imbalance.residualBottom)
+                    imbalance.lastStateBar := bar_index
+                    removeImbalance := high >= imbalance.originalTop
+        if removeImbalance
+            f_deleteImbalance(imbalance)
+            array.remove(activeImbalances, imbalanceIndex)
+        else
+            array.set(activeImbalances, imbalanceIndex, imbalance)
+
+while array.size(activeImbalances) > MAX_ACTIVE_IMBALANCES
+    ActiveImbalance oldestImbalance = array.shift(activeImbalances)
+    f_deleteImbalance(oldestImbalance)
+
+array<float> levelPrices = array.new_float()
+array<float> levelWeights = array.new_float()
+array<int> levelDirections = array.new_int()
+array<int> levelFamilies = array.new_int()
+
+if useHtfStructure
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, htf1SwingHigh, 5.0, -1, FAM_HTF_STRUCTURE, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, htf1SwingLow, 5.0, 1, FAM_HTF_STRUCTURE, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, htf2SwingHigh, 7.0, -1, FAM_HTF_STRUCTURE, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, htf2SwingLow, 7.0, 1, FAM_HTF_STRUCTURE, maximumDistance)
+if usePriorAuction
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, htf1PrevHigh, 4.0, -1, FAM_PRIOR_AUCTION, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, htf1PrevLow, 4.0, 1, FAM_PRIOR_AUCTION, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, htf2PrevHigh, 6.0, -1, FAM_PRIOR_AUCTION, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, htf2PrevLow, 6.0, 1, FAM_PRIOR_AUCTION, maximumDistance)
+    if chartSeconds < 86400
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, prevDayHigh, 3.0, -1, FAM_PRIOR_AUCTION, maximumDistance)
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, prevDayLow, 3.0, 1, FAM_PRIOR_AUCTION, maximumDistance)
+    if chartSeconds <= 86400
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, prevWeekHigh, 4.0, -1, FAM_PRIOR_AUCTION, maximumDistance)
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, prevWeekLow, 4.0, 1, FAM_PRIOR_AUCTION, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, prevMonthHigh, 5.0, -1, FAM_PRIOR_AUCTION, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, prevMonthLow, 5.0, 1, FAM_PRIOR_AUCTION, maximumDistance)
+    if supportsCashAuction
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, priorCashHigh, 5.0, -1, FAM_PRIOR_AUCTION, maximumDistance)
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, priorCashLow, 5.0, 1, FAM_PRIOR_AUCTION, maximumDistance)
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, priorCashClose, 4.0, 0, FAM_PRIOR_AUCTION, maximumDistance)
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, cashOpen, 4.0, 0, FAM_PRIOR_AUCTION, maximumDistance)
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, overnightHigh, 4.0, -1, FAM_PRIOR_AUCTION, maximumDistance)
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, overnightLow, 4.0, 1, FAM_PRIOR_AUCTION, maximumDistance)
+        if initialBalanceReady
+            f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, initialBalanceHigh, 3.0, -1, FAM_PRIOR_AUCTION, maximumDistance)
+            f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, initialBalanceLow, 3.0, 1, FAM_PRIOR_AUCTION, maximumDistance)
+if useAnchoredValue
+    if chartSeconds < 86400
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, dayVwap, 3.0, 0, FAM_ANCHORED_VALUE, maximumDistance)
+    if chartSeconds <= 86400
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, weekVwap, 4.0, 0, FAM_ANCHORED_VALUE, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, monthVwap, 5.0, 0, FAM_ANCHORED_VALUE, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, eventVwap, 5.0, 0, FAM_ANCHORED_VALUE, maximumDistance)
+if useVolumeProfile
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, profilePoc, 4.0, 0, FAM_PROFILE, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, profileVah, 5.0, -1, FAM_PROFILE, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, profileVal, 5.0, 1, FAM_PROFILE, maximumDistance)
+if useMovingAverages
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, ema20, 1.0, 0, FAM_MOVING_AVERAGE, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, ema50, 2.0, 0, FAM_MOVING_AVERAGE, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, sma200, 3.0, 0, FAM_MOVING_AVERAGE, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, htf1Ma, 3.0, 0, FAM_MOVING_AVERAGE, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, htf2Ma, 4.0, 0, FAM_MOVING_AVERAGE, maximumDistance)
+if useImbalances
+    for imbalance in activeImbalances
+        if not imbalance.isInverse
+            f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, imbalance.center, 2.0, imbalance.direction, FAM_IMBALANCE, maximumDistance)
+if usePeriodOpens
+    if chartSeconds < 86400
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, dayOpen, 2.0, 0, FAM_PERIOD_OPEN, maximumDistance)
+    if chartSeconds <= 86400
+        f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, weekOpen, 3.0, 0, FAM_PERIOD_OPEN, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, monthOpen, 4.0, 0, FAM_PERIOD_OPEN, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, htf1Open, 3.0, 0, FAM_PERIOD_OPEN, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, htf2Open, 4.0, 0, FAM_PERIOD_OPEN, maximumDistance)
+if useOrderClusters
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, roundBelow, 1.5, 0, FAM_ORDER_CLUSTER, maximumDistance)
+    f_addLevel(levelPrices, levelWeights, levelDirections, levelFamilies, roundAbove, 1.5, 0, FAM_ORDER_CLUSTER, maximumDistance)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Evidence-class-deduplicated clustering
+// ─────────────────────────────────────────────────────────────────────────────
+
+array<float> clusterCenters = array.new_float()
+array<float> clusterTops = array.new_float()
+array<float> clusterBottoms = array.new_float()
+array<int> clusterDirections = array.new_int()
+array<int> clusterStrengths = array.new_int()
+array<float> clusterMasses = array.new_float()
+array<float> candidateCenters = array.new_float()
+array<float> candidateTops = array.new_float()
+array<float> candidateBottoms = array.new_float()
+array<int> candidateDirections = array.new_int()
+array<int> candidateStrengths = array.new_int()
+array<float> candidateMasses = array.new_float()
+array<int> candidateEvidenceCounts = array.new_int()
+array<float> candidateWeights = array.new_float()
+var array<float> evidenceBest = array.new_float(EVIDENCE_CLASS_COUNT, 0.0)
+var array<float> evidencePrice = array.new_float(EVIDENCE_CLASS_COUNT, na)
+var array<int> evidenceDirection = array.new_int(EVIDENCE_CLASS_COUNT, 0)
+
+int levelCount = array.size(levelPrices)
+if barstate.isconfirmed and levelCount >= minFamilies
+    for seed = 0 to levelCount - 1
+        float seedPrice = array.get(levelPrices, seed)
+        array.fill(evidenceBest, 0.0)
+        array.fill(evidencePrice, na)
+        array.fill(evidenceDirection, 0)
+        for candidate = 0 to levelCount - 1
+            float candidatePrice = array.get(levelPrices, candidate)
+            if math.abs(candidatePrice - seedPrice) <= clusterTolerance
+                int family = array.get(levelFamilies, candidate)
+                int evidenceClass = f_evidenceClass(family)
+                float weight = array.get(levelWeights, candidate)
+                float currentBest = array.get(evidenceBest, evidenceClass)
+                float currentPrice = array.get(evidencePrice, evidenceClass)
+                if weight > currentBest or weight == currentBest and candidatePrice < currentPrice
+                    array.set(evidenceBest, evidenceClass, weight)
+                    array.set(evidencePrice, evidenceClass, candidatePrice)
+                    array.set(evidenceDirection, evidenceClass, array.get(levelDirections, candidate))
+
+        int evidenceCount = 0
+        float totalWeight = 0.0
+        float weightedPrice = 0.0
+        float directionalWeight = 0.0
+        float contributingHigh = na
+        float contributingLow = na
+        for evidenceClass = 0 to EVIDENCE_CLASS_COUNT - 1
+            float weight = array.get(evidenceBest, evidenceClass)
+            if weight > 0
+                float familyLevel = array.get(evidencePrice, evidenceClass)
+                evidenceCount += 1
+                totalWeight += weight
+                weightedPrice += familyLevel * weight
+                directionalWeight += array.get(evidenceDirection, evidenceClass) * weight
+                contributingHigh := na(contributingHigh) ? familyLevel : math.max(contributingHigh, familyLevel)
+                contributingLow := na(contributingLow) ? familyLevel : math.min(contributingLow, familyLevel)
+
+        if evidenceCount >= minFamilies and totalWeight >= minClusterWeight
+            float center = weightedPrice / totalWeight
+            float directionRatio = directionalWeight / totalWeight
+            int directionalBias = directionRatio >= 0.20 ? 1 : directionRatio <= -0.20 ? -1 : 0
+            int direction = directionalBias
+            float padding = math.max(syminfo.mintick * 2.0, atr * 0.04)
+            float maximumHalfWidth = atr * maxWidthAtr * 0.5
+            float minimumHalfWidth = math.max(syminfo.mintick * 2.0, atr * 0.04)
+            float top = math.min(contributingHigh + padding, center + maximumHalfWidth)
+            float bottom = math.max(contributingLow - padding, center - maximumHalfWidth)
+            top := math.max(top, center + minimumHalfWidth)
+            bottom := math.min(bottom, center - minimumHalfWidth)
+            float rawStrength = totalWeight / 30.0 * 100.0
+            int strength = int(math.min(100.0, math.round(rawStrength * regimeQuality)))
+
+            array.push(candidateCenters, center)
+            array.push(candidateTops, top)
+            array.push(candidateBottoms, bottom)
+            array.push(candidateDirections, direction)
+            array.push(candidateStrengths, strength)
+            array.push(candidateMasses, math.max(1.0, float(strength)))
+            array.push(candidateEvidenceCounts, evidenceCount)
+            array.push(candidateWeights, totalWeight)
+
+    // Deterministic fixed anchors prevent input-order drift and A-B-C chaining.
+    int candidateCount = array.size(candidateCenters)
+    array<bool> candidateUsed = array.new_bool(candidateCount, false)
+    if candidateCount > 0
+        for anchorPass = 0 to candidateCount - 1
+            int anchorIndex = -1
+            int bestEvidenceCount = -1
+            float bestWeight = -1.0
+            int bestStrength = -1
+            float bestSpan = 1e20
+            float bestCenter = 1e20
+            for candidateIndex = 0 to candidateCount - 1
+                if not array.get(candidateUsed, candidateIndex)
+                    int candidateEvidenceCount = array.get(candidateEvidenceCounts, candidateIndex)
+                    float candidateWeight = array.get(candidateWeights, candidateIndex)
+                    int candidateStrength = array.get(candidateStrengths, candidateIndex)
+                    float candidateSpan = array.get(candidateTops, candidateIndex) - array.get(candidateBottoms, candidateIndex)
+                    float candidateCenter = array.get(candidateCenters, candidateIndex)
+                    bool betterAnchor = candidateEvidenceCount > bestEvidenceCount or candidateEvidenceCount == bestEvidenceCount and candidateWeight > bestWeight or candidateEvidenceCount == bestEvidenceCount and candidateWeight == bestWeight and candidateStrength > bestStrength or candidateEvidenceCount == bestEvidenceCount and candidateWeight == bestWeight and candidateStrength == bestStrength and candidateSpan < bestSpan or candidateEvidenceCount == bestEvidenceCount and candidateWeight == bestWeight and candidateStrength == bestStrength and candidateSpan == bestSpan and candidateCenter < bestCenter
+                    if betterAnchor
+                        anchorIndex := candidateIndex
+                        bestEvidenceCount := candidateEvidenceCount
+                        bestWeight := candidateWeight
+                        bestStrength := candidateStrength
+                        bestSpan := candidateSpan
+                        bestCenter := candidateCenter
+
+            if anchorIndex >= 0
+                float anchorCenter = array.get(candidateCenters, anchorIndex)
+                int anchorDirection = array.get(candidateDirections, anchorIndex)
+                float combinedMass = 0.0
+                float weightedCenter = 0.0
+                float weightedTop = 0.0
+                float weightedBottom = 0.0
+                int clusterStrength = 0
+                for memberIndex = 0 to candidateCount - 1
+                    float memberCenter = array.get(candidateCenters, memberIndex)
+                    int memberDirection = array.get(candidateDirections, memberIndex)
+                    if not array.get(candidateUsed, memberIndex) and memberDirection == anchorDirection and math.abs(memberCenter - anchorCenter) <= zoneNeighborhood
+                        float memberMass = array.get(candidateMasses, memberIndex)
+                        int memberStrength = array.get(candidateStrengths, memberIndex)
+                        combinedMass += memberMass
+                        weightedCenter += memberCenter * memberMass
+                        weightedTop += array.get(candidateTops, memberIndex) * memberMass
+                        weightedBottom += array.get(candidateBottoms, memberIndex) * memberMass
+                        clusterStrength := math.max(clusterStrength, memberStrength)
+                        array.set(candidateUsed, memberIndex, true)
+                array.push(clusterCenters, weightedCenter / combinedMass)
+                array.push(clusterTops, weightedTop / combinedMass)
+                array.push(clusterBottoms, weightedBottom / combinedMass)
+                array.push(clusterDirections, anchorDirection)
+                array.push(clusterStrengths, clusterStrength)
+                array.push(clusterMasses, combinedMass)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Persistent zone lifecycle
+// ─────────────────────────────────────────────────────────────────────────────
+
+if barstate.isconfirmed
+    array<bool> clusterMatched = array.new_bool(array.size(clusterCenters), false)
+
+    if array.size(zones) > 0
+        for zoneIndex = array.size(zones) - 1 to 0
+            ReactionZone zone = array.get(zones, zoneIndex)
+            int bestCluster = -1
+            float bestDistance = 1e20
+            if array.size(clusterCenters) > 0
+                for clusterIndex = 0 to array.size(clusterCenters) - 1
+                    float distance = math.abs(zone.center - array.get(clusterCenters, clusterIndex))
+                    int clusterDirection = array.get(clusterDirections, clusterIndex)
+                    bool clusterDirectionCompatible = zone.direction == clusterDirection or zone.direction == 0 or clusterDirection == 0
+                    if not array.get(clusterMatched, clusterIndex) and clusterDirectionCompatible and distance <= zoneNeighborhood and distance < bestDistance
+                        bestCluster := clusterIndex
+                        bestDistance := distance
+
+            if bestCluster >= 0
+                int currentClusterStrength = array.get(clusterStrengths, bestCluster)
+                if zone.direction == 0 and array.get(clusterDirections, bestCluster) != 0
+                    zone.direction := array.get(clusterDirections, bestCluster)
+                zone.lastSupportBar := bar_index
+                zone.strength := math.max(zone.strength, currentClusterStrength - math.max(0, zone.touches - 1) * 8)
+                array.set(clusterMatched, bestCluster, true)
+
+            float invalidationBuffer = math.max(syminfo.mintick * 2.0, atr * invalidationAtr)
+            bool invalidated = zone.direction == 1 ? close < zone.bottom - invalidationBuffer : zone.direction == -1 ? close > zone.top + invalidationBuffer : false
+            bool unsupported = bar_index - zone.lastSupportBar > staleBars
+            if invalidated or unsupported
+                if invalidated
+                    f_emit("invalidation", zone, activeMode, enableAlerts)
+                f_deleteZone(zone)
+                array.remove(zones, zoneIndex)
+            else
+                bool intersects = high >= zone.bottom and low <= zone.top
+                bool newInteraction = intersects and not zone.interacting and bar_index > zone.createdBar
+                if newInteraction
+                    zone.touches += 1
+                    zone.lastTouchBar := bar_index
+                    if zone.touches > 1
+                        zone.strength := math.max(0, zone.strength - 8)
+                    bool participationHold = timeAdjustedParticipation >= 1.5 and (zone.direction == 1 ? close >= zone.center : zone.direction == -1 ? close <= zone.center : true)
+                    if participationHold
+                        zone.strength := math.min(100, zone.strength + 2)
+                    f_emit("interaction", zone, activeMode, enableAlerts)
+
+                if zone.interacting and not intersects
+                    bool cleanRejection = zone.direction == 1 ? close > zone.top : zone.direction == -1 ? close < zone.bottom : math.abs(close - zone.center) > zone.top - zone.bottom
+                    if cleanRejection and bar_index - zone.lastTouchBar <= 3
+                        zone.strength := math.min(100, zone.strength + 3)
+                        f_emit("strengthened", zone, activeMode, enableAlerts)
+                zone.interacting := intersects
+
+                if zone.strength < 25
+                    f_deleteZone(zone)
+                    array.remove(zones, zoneIndex)
+                else
+                    f_updateVisuals(zone, atr)
+                    array.set(zones, zoneIndex, zone)
+
+    if array.size(clusterCenters) > 0
+        for clusterIndex = 0 to array.size(clusterCenters) - 1
+            if not array.get(clusterMatched, clusterIndex)
+                int direction = array.get(clusterDirections, clusterIndex)
+                float top = array.get(clusterTops, clusterIndex)
+                float bottom = array.get(clusterBottoms, clusterIndex)
+                float center = array.get(clusterCenters, clusterIndex)
+                int strength = array.get(clusterStrengths, clusterIndex)
+                float compositeWeight = array.get(clusterMasses, clusterIndex)
+                ReactionZone newZone = ReactionZone.new(direction, top, bottom, center, strength, 0, bar_index, bar_index, na, false, true, compositeWeight, na, na)
+                array.push(zones, newZone)
+
+    // Consolidate nearby anchored zones at a causal strength-weighted centroid.
+    if array.size(zones) > 1
+        int survivorIndex = 0
+        while survivorIndex < array.size(zones) - 1
+            ReactionZone survivor = array.get(zones, survivorIndex)
+            int absorbedIndex = array.size(zones) - 1
+            while absorbedIndex > survivorIndex
+                ReactionZone absorbed = array.get(zones, absorbedIndex)
+                float centerDistance = math.abs(survivor.center - absorbed.center)
+                float bandGap = math.max(0.0, math.max(survivor.bottom, absorbed.bottom) - math.min(survivor.top, absorbed.top))
+                bool directionCompatible = survivor.direction == absorbed.direction or survivor.direction == 0 or absorbed.direction == 0
+                if directionCompatible and (centerDistance <= zoneNeighborhood or bandGap <= clusterTolerance)
+                    float survivorMass = math.max(1.0, survivor.compositeWeight)
+                    float absorbedMass = math.max(1.0, absorbed.compositeWeight)
+                    float combinedMass = survivorMass + absorbedMass
+                    float compositeCenter = (survivor.center * survivorMass + absorbed.center * absorbedMass) / combinedMass
+                    float compositeTop = (survivor.top * survivorMass + absorbed.top * absorbedMass) / combinedMass
+                    float compositeBottom = (survivor.bottom * survivorMass + absorbed.bottom * absorbedMass) / combinedMass
+                    int compositeDirection = survivor.direction == 0 ? absorbed.direction : absorbed.direction == 0 ? survivor.direction : absorbed.strength > survivor.strength ? absorbed.direction : survivor.direction
+                    int compositeStrength = math.max(survivor.strength, absorbed.strength)
+                    int compositeTouches = math.max(survivor.touches, absorbed.touches)
+                    int compositeLastSupport = math.max(survivor.lastSupportBar, absorbed.lastSupportBar)
+                    int compositeLastTouch = na(survivor.lastTouchBar) ? absorbed.lastTouchBar : na(absorbed.lastTouchBar) ? survivor.lastTouchBar : math.max(survivor.lastTouchBar, absorbed.lastTouchBar)
+                    bool compositeInteracting = survivor.interacting or absorbed.interacting
+                    bool compositePendingNewAlert = survivor.pendingNewAlert and absorbed.pendingNewAlert
+                    f_deleteZone(survivor)
+                    f_deleteZone(absorbed)
+                    survivor := ReactionZone.new(compositeDirection, compositeTop, compositeBottom, compositeCenter, compositeStrength, compositeTouches, bar_index, compositeLastSupport, compositeLastTouch, compositeInteracting, compositePendingNewAlert, combinedMass, na, na)
+                    array.set(zones, survivorIndex, survivor)
+                    array.remove(zones, absorbedIndex)
+                    absorbedIndex := array.size(zones)
+                absorbedIndex -= 1
+            array.set(zones, survivorIndex, survivor)
+            survivorIndex += 1
+
+    while array.size(zones) > maxActiveZones
+        int weakestIndex = 0
+        ReactionZone firstZone = array.get(zones, 0)
+        int weakestStrength = firstZone.strength
+        for zoneIndex = 1 to array.size(zones) - 1
+            ReactionZone candidateZone = array.get(zones, zoneIndex)
+            int candidateStrength = candidateZone.strength
+            if candidateStrength < weakestStrength
+                weakestStrength := candidateStrength
+                weakestIndex := zoneIndex
+        ReactionZone weakestZone = array.get(zones, weakestIndex)
+        f_deleteZone(weakestZone)
+        array.remove(zones, weakestIndex)
+
+    // Materialize only final survivors so temporary candidates cannot consume
+    // drawing limits or emit alerts for zones absorbed on the same bar.
+    if array.size(zones) > 0
+        for zoneIndex = 0 to array.size(zones) - 1
+            ReactionZone zone = array.get(zones, zoneIndex)
+            color zoneColor = f_zoneColor(zone.direction)
+            if na(zone.area)
+                zone.area := box.new(bar_index, zone.top, bar_index + 1, zone.bottom, border_color = color.new(zoneColor, 58), border_width = 1, extend = extend.right, bgcolor = color.new(zoneColor, f_zoneTransparency(zone.strength)))
+            if na(zone.centerLine)
+                zone.centerLine := line.new(bar_index, zone.center, bar_index + 1, zone.center, color = color.new(zoneColor, 8), width = f_lineWidth(zone.strength), extend = extend.right)
+            f_updateVisuals(zone, atr)
+            if zone.pendingNewAlert
+                f_emit("new_zone", zone, activeMode, enableAlerts)
+                zone.pendingNewAlert := false
+            array.set(zones, zoneIndex, zone)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Ranked FVG / IFVG context
+// Two per direction across both states; reaction-zone overlap outranks
+// proximity, which outranks recency. These visuals never affect zone scoring.
+// ─────────────────────────────────────────────────────────────────────────────
+
+array<bool> visibleImbalances = array.new_bool(array.size(activeImbalances), false)
+if barstate.isconfirmed and array.size(activeImbalances) > 0
+    for directionPass = 0 to 1
+        int wantedDirection = directionPass == 0 ? 1 : -1
+        for visibleRank = 0 to MAX_VISIBLE_IMBALANCES_PER_DIRECTION - 1
+            int bestImbalanceIndex = -1
+            float bestImbalancePriority = -1e20
+            for imbalanceIndex = 0 to array.size(activeImbalances) - 1
+                ActiveImbalance imbalance = array.get(activeImbalances, imbalanceIndex)
+                if imbalance.direction == wantedDirection and not array.get(visibleImbalances, imbalanceIndex) and (not imbalance.isInverse or bar_index > imbalance.createdBar)
+                    float bandTop = imbalance.isInverse ? imbalance.originalTop : imbalance.residualTop
+                    float bandBottom = imbalance.isInverse ? imbalance.originalBottom : imbalance.residualBottom
+                    float zoneOverlapPriority = f_bandOverlapsReaction(bandTop, bandBottom) ? 1000000.0 : 0.0
+                    float distancePriority = -math.abs(close - imbalance.center) / math.max(atr, syminfo.mintick) * 100.0
+                    float recencyPriority = -float(bar_index - imbalance.createdBar) * 0.01
+                    float selectionPriority = zoneOverlapPriority + distancePriority + recencyPriority + imbalance.quality * 0.001
+                    if selectionPriority > bestImbalancePriority
+                        bestImbalancePriority := selectionPriority
+                        bestImbalanceIndex := imbalanceIndex
+            if bestImbalanceIndex >= 0
+                array.set(visibleImbalances, bestImbalanceIndex, true)
+
+if barstate.isconfirmed and array.size(activeImbalances) > 0
+    for imbalanceIndex = 0 to array.size(activeImbalances) - 1
+        ActiveImbalance imbalance = array.get(activeImbalances, imbalanceIndex)
+        bool shouldShowImbalance = array.get(visibleImbalances, imbalanceIndex)
+        if shouldShowImbalance
+            float bandTop = imbalance.isInverse ? imbalance.originalTop : imbalance.residualTop
+            float bandBottom = imbalance.isInverse ? imbalance.originalBottom : imbalance.residualBottom
+            color imbalanceColor = f_zoneColor(imbalance.direction)
+            bool imbalanceOverlapsReaction = f_bandOverlapsReaction(bandTop, bandBottom)
+            int fillTransparency = imbalance.isInverse or imbalanceOverlapsReaction ? 100 : 90
+            if na(imbalance.area)
+                imbalance.area := box.new(imbalance.createdBar, bandTop, bar_index + 1, bandBottom, border_color = color.new(imbalanceColor, imbalance.isInverse ? 35 : 48), border_width = 1, border_style = imbalance.isInverse ? line.style_dashed : line.style_solid, extend = extend.right, bgcolor = color.new(imbalanceColor, fillTransparency))
+            else
+                box.set_top(imbalance.area, bandTop)
+                box.set_bottom(imbalance.area, bandBottom)
+                box.set_right(imbalance.area, bar_index + 1)
+                box.set_border_color(imbalance.area, color.new(imbalanceColor, imbalance.isInverse ? 35 : 48))
+                box.set_border_style(imbalance.area, imbalance.isInverse ? line.style_dashed : line.style_solid)
+                box.set_bgcolor(imbalance.area, color.new(imbalanceColor, fillTransparency))
+            string imbalanceTagText = imbalance.isInverse ? "IFVG" : "FVG"
+            if na(imbalance.tag)
+                imbalance.tag := label.new(x = bar_index + 2, y = imbalance.center, text = imbalanceTagText, color = color.new(color.black, 100), textcolor = color.new(imbalanceColor, 8), style = label.style_label_left, size = size.tiny)
+            else
+                label.set_xy(imbalance.tag, bar_index + 2, imbalance.center)
+                label.set_text(imbalance.tag, imbalanceTagText)
+                label.set_textcolor(imbalance.tag, color.new(imbalanceColor, 8))
+        else
+            if not na(imbalance.area)
+                box.delete(imbalance.area)
+                imbalance.area := na
+            if not na(imbalance.tag)
+                label.delete(imbalance.tag)
+                imbalance.tag := na
+        array.set(activeImbalances, imbalanceIndex, imbalance)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Opening gaps (NDOG / NWOG)
+// Confirmed exchange-session opens versus the prior confirmed close. Gaps are
+// visual-only context and never enter reaction-zone clustering.
+// ─────────────────────────────────────────────────────────────────────────────
+
+bool equityCashGapMode = chartSeconds < 86400 and (activeMode == "Index ETF" or activeMode == "Large Cap" or activeMode == "Small Cap")
+bool openingGapModeEligible = activeMode != "Crypto" and chartSeconds <= 86400
+bool newDayBoundary = timeframe.change("D")
+bool newWeekBoundary = timeframe.change("W")
+int cashWeekKey = year(time, "America/New_York") * 100 + weekofyear(time, "America/New_York")
+var int lastCashGapWeekKey = na
+bool cashWeekStart = cashSessionStart and (na(lastCashGapWeekKey) or cashWeekKey != lastCashGapWeekKey)
+if cashSessionStart
+    lastCashGapWeekKey := cashWeekKey
+float minimumOpeningGapSize = math.max(syminfo.mintick * 2.0, atr * 0.05)
+
+if barstate.isconfirmed and openingGapModeEligible
+    bool weeklyBoundary = equityCashGapMode ? cashWeekStart : newWeekBoundary
+    bool dailyBoundary = equityCashGapMode ? cashSessionStart and not cashWeekStart : newDayBoundary and not newWeekBoundary
+    float sessionGapOpen = equityCashGapMode ? cashOpen : weeklyBoundary ? weekOpen : dayOpen
+    float sessionGapClose = equityCashGapMode ? priorCashClose : weeklyBoundary ? prevWeekClose : prevDayClose
+    bool weeklyGapDetected = weeklyBoundary and not na(sessionGapClose) and math.abs(sessionGapOpen - sessionGapClose) >= minimumOpeningGapSize
+    bool dailyGapDetected = dailyBoundary and not na(sessionGapClose) and math.abs(sessionGapOpen - sessionGapClose) >= minimumOpeningGapSize
+    if weeklyGapDetected
+        float gapTop = math.max(sessionGapOpen, sessionGapClose)
+        float gapBottom = math.min(sessionGapOpen, sessionGapClose)
+        int gapDirection = sessionGapOpen > sessionGapClose ? 1 : -1
+        array.push(activeOpeningGaps, OpeningGap.new(gapTop, gapBottom, gapTop, gapBottom, gapDirection, bar_index, bar_index, true, na, na))
+    else if dailyGapDetected
+        float gapTop = math.max(sessionGapOpen, sessionGapClose)
+        float gapBottom = math.min(sessionGapOpen, sessionGapClose)
+        int gapDirection = sessionGapOpen > sessionGapClose ? 1 : -1
+        array.push(activeOpeningGaps, OpeningGap.new(gapTop, gapBottom, gapTop, gapBottom, gapDirection, bar_index, bar_index, false, na, na))
+
+if barstate.isconfirmed and array.size(activeOpeningGaps) > 0
+    for gapIndex = array.size(activeOpeningGaps) - 1 to 0
+        OpeningGap gap = array.get(activeOpeningGaps, gapIndex)
+        bool removeGap = false
+        if gap.direction == 1 and low < gap.residualTop
+            gap.residualTop := math.min(gap.residualTop, math.max(low, gap.originalBottom))
+            gap.lastStateBar := bar_index
+            removeGap := low <= gap.originalBottom
+        else if gap.direction == -1 and high > gap.residualBottom
+            gap.residualBottom := math.max(gap.residualBottom, math.min(high, gap.originalTop))
+            gap.lastStateBar := bar_index
+            removeGap := high >= gap.originalTop
+        if removeGap
+            f_deleteOpeningGap(gap)
+            array.remove(activeOpeningGaps, gapIndex)
+        else
+            array.set(activeOpeningGaps, gapIndex, gap)
+
+while array.size(activeOpeningGaps) > MAX_ACTIVE_OPENING_GAPS
+    OpeningGap oldestOpeningGap = array.shift(activeOpeningGaps)
+    f_deleteOpeningGap(oldestOpeningGap)
+
+array<bool> visibleOpeningGaps = array.new_bool(array.size(activeOpeningGaps), false)
+if barstate.isconfirmed and array.size(activeOpeningGaps) > 0
+    int openingGapsPerKind = MAX_VISIBLE_OPENING_GAPS_PER_KIND
+    for gapKindPass = 0 to 1
+        bool wantedWeekly = gapKindPass == 1
+        for visibleGapRank = 0 to openingGapsPerKind - 1
+            int bestGapIndex = -1
+            float bestGapDistance = 1e20
+            for gapIndex = 0 to array.size(activeOpeningGaps) - 1
+                OpeningGap gap = array.get(activeOpeningGaps, gapIndex)
+                float gapCenter = math.avg(gap.residualTop, gap.residualBottom)
+                float gapDistance = math.abs(close - gapCenter)
+                if gap.isWeekly == wantedWeekly and not array.get(visibleOpeningGaps, gapIndex) and gapDistance < bestGapDistance
+                    bestGapDistance := gapDistance
+                    bestGapIndex := gapIndex
+            if bestGapIndex >= 0
+                array.set(visibleOpeningGaps, bestGapIndex, true)
+
+if barstate.isconfirmed and array.size(activeOpeningGaps) > 0
+    for gapIndex = 0 to array.size(activeOpeningGaps) - 1
+        OpeningGap gap = array.get(activeOpeningGaps, gapIndex)
+        bool shouldShowGap = array.get(visibleOpeningGaps, gapIndex)
+        if shouldShowGap
+            color gapColor = gap.isWeekly ? color.rgb(202, 174, 108) : color.rgb(112, 142, 160)
+            float gapCenter = math.avg(gap.residualTop, gap.residualBottom)
+            bool gapOverlapsReaction = f_insideReactionZone(gapCenter)
+            if na(gap.area) or gap.lastStateBar == bar_index
+                if not na(gap.area)
+                    box.delete(gap.area)
+                gap.area := box.new(gap.createdBar, gap.residualTop, bar_index + 1, gap.residualBottom, border_color = color.new(gapColor, gapOverlapsReaction ? 68 : 38), border_width = 1, border_style = gap.isWeekly ? line.style_solid : line.style_dashed, extend = extend.right, bgcolor = color.new(gapColor, 100))
+            else
+                box.set_top(gap.area, gap.residualTop)
+                box.set_bottom(gap.area, gap.residualBottom)
+                box.set_right(gap.area, bar_index + 1)
+                box.set_border_color(gap.area, color.new(gapColor, gapOverlapsReaction ? 68 : 38))
+                box.set_bgcolor(gap.area, color.new(gapColor, 100))
+            string gapTagText = gap.isWeekly ? "NWOG" : "NDOG"
+            if na(gap.tag)
+                gap.tag := label.new(x = bar_index + 8, y = gapCenter, text = gapTagText, color = color.new(color.black, 100), textcolor = color.new(gapColor, 5), style = label.style_label_left, size = size.tiny)
+            else
+                label.set_xy(gap.tag, bar_index + 8, gapCenter)
+                label.set_text(gap.tag, gapTagText)
+                label.set_textcolor(gap.tag, color.new(gapColor, 5))
+        else
+            if not na(gap.area)
+                box.delete(gap.area)
+                gap.area := na
+            if not na(gap.tag)
+                label.delete(gap.tag)
+                gap.tag := na
+        array.set(activeOpeningGaps, gapIndex, gap)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Context-only market state
+// Calculated downstream so bias and move health cannot affect reaction zones.
+// ─────────────────────────────────────────────────────────────────────────────
+
+float internalSwingHighPivot = ta.pivothigh(high, pivotStrength, pivotStrength)
+float internalSwingLowPivot = ta.pivotlow(low, pivotStrength, pivotStrength)
+float structureBuffer = math.max(syminfo.mintick * 2.0, atr * structureBreakAtr)
+float structureProminence = atr * structureProminenceAtr
+
+var float protectedHigh = na
+var float protectedLow = na
+var float previousInternalHigh = na
+var float previousInternalLow = na
+var int lastInternalHighBar = na
+var int lastInternalLowBar = na
+var int internalDirection = 0
+
+bool acceptedInternalHigh = false
+bool acceptedInternalLow = false
+if barstate.isconfirmed and not na(internalSwingHighPivot)
+    bool separatedHigh = na(lastInternalHighBar) or bar_index - lastInternalHighBar >= pivotStrength
+    bool prominentHigh = na(protectedLow) or internalSwingHighPivot - protectedLow >= structureProminence
+    if separatedHigh and prominentHigh
+        previousInternalHigh := protectedHigh
+        protectedHigh := internalSwingHighPivot
+        lastInternalHighBar := bar_index
+        acceptedInternalHigh := true
+if barstate.isconfirmed and not na(internalSwingLowPivot)
+    bool separatedLow = na(lastInternalLowBar) or bar_index - lastInternalLowBar >= pivotStrength
+    bool prominentLow = na(protectedHigh) or protectedHigh - internalSwingLowPivot >= structureProminence
+    if separatedLow and prominentLow
+        previousInternalLow := protectedLow
+        protectedLow := internalSwingLowPivot
+        lastInternalLowBar := bar_index
+        acceptedInternalLow := true
+
+if barstate.isconfirmed and not na(previousInternalHigh) and not na(previousInternalLow)
+    if protectedHigh > previousInternalHigh and protectedLow > previousInternalLow
+        internalDirection := 1
+    else if protectedHigh < previousInternalHigh and protectedLow < previousInternalLow
+        internalDirection := -1
+
+float breakBody = math.abs(close - open)
+float breakRange = math.max(high - low, syminfo.mintick)
+bool displacementBreak = breakBody >= atr * 0.35 and breakBody / breakRange >= 0.45
+bool acceptedBreakHigh = not na(protectedHigh) and close > protectedHigh + structureBuffer and close[1] <= protectedHigh + structureBuffer and displacementBreak
+bool acceptedBreakLow = not na(protectedLow) and close < protectedLow - structureBuffer and close[1] >= protectedLow - structureBuffer and displacementBreak
+bool transitionBreak = barstate.isconfirmed and ((internalDirection == -1 and acceptedBreakHigh) or (internalDirection == 1 and acceptedBreakLow))
+int breakDirection = barstate.isconfirmed and acceptedBreakHigh ? 1 : barstate.isconfirmed and acceptedBreakLow ? -1 : 0
+var int structureTransitionDirection = 0
+if barstate.isconfirmed
+    if transitionBreak
+        structureTransitionDirection := breakDirection
+    else if structureTransitionDirection != 0 and (internalDirection == structureTransitionDirection or breakDirection == -structureTransitionDirection)
+        structureTransitionDirection := 0
+
+int htf1Direction = not na(htf1PriorSwingHigh) and not na(htf1PriorSwingLow) ? (htf1SwingHigh > htf1PriorSwingHigh and htf1SwingLow > htf1PriorSwingLow ? 1 : htf1SwingHigh < htf1PriorSwingHigh and htf1SwingLow < htf1PriorSwingLow ? -1 : 0) : 0
+int htf2Direction = not na(htf2PriorSwingHigh) and not na(htf2PriorSwingLow) ? (htf2SwingHigh > htf2PriorSwingHigh and htf2SwingLow > htf2PriorSwingLow ? 1 : htf2SwingHigh < htf2PriorSwingHigh and htf2SwingLow < htf2PriorSwingLow ? -1 : 0) : 0
+int primaryStructureDirection = htf2Direction != 0 ? htf2Direction : htf1Direction
+bool higherTimeframeConflict = htf1Direction != 0 and htf2Direction != 0 and htf1Direction != htf2Direction
+bool internalStructureConflict = primaryStructureDirection != 0 and internalDirection != 0 and internalDirection != primaryStructureDirection
+bool structureConflict = higherTimeframeConflict or internalStructureConflict
+
+float pathLength = math.sum(math.abs(ta.change(close)), momentumLookback)
+float directionalEfficiency = pathLength > 0 ? math.abs(close - close[momentumLookback]) / pathLength : 0.0
+float normalizedVelocity = atr > 0 ? math.abs(close - close[momentumLookback]) / atr / momentumLookback : 0.0
+float priorVelocity = atr[momentumLookback] > 0 ? math.abs(close[momentumLookback] - close[momentumLookback * 2]) / atr[momentumLookback] / momentumLookback : normalizedVelocity
+float velocityRatio = priorVelocity > 0 ? normalizedVelocity / priorVelocity : 1.0
+float bodyQuality = ta.sma(math.abs(close - open) / math.max(high - low, syminfo.mintick), momentumLookback)
+float activeStructureRange = not na(protectedHigh) and not na(protectedLow) ? math.max(protectedHigh - protectedLow, syminfo.mintick) : atr
+float extensionProgress = internalDirection == 1 ? (close - nz(protectedLow, close)) / activeStructureRange : internalDirection == -1 ? (nz(protectedHigh, close) - close) / activeStructureRange : 0.5
+extensionProgress := math.max(0.0, math.min(1.0, extensionProgress))
+int moveHealth = int(math.round(math.min(100.0, directionalEfficiency * 35.0 + math.min(1.0, normalizedVelocity / 0.15) * 20.0 + bodyQuality * 20.0 + extensionProgress * 15.0 + math.min(1.0, timeAdjustedParticipation / 1.5) * 10.0)))
+
+string marketState = structureTransitionDirection != 0 or structureConflict ? "TRANSITION" : directionalEfficiency < 0.25 ? "RANGE" : "CONTINUATION"
+string moveHealthState = marketState == "TRANSITION" ? "TRANSITION" : marketState == "RANGE" ? "RANGE" : extensionProgress < 0.35 and velocityRatio < 0.70 ? "FAILED EXTENSION" : velocityRatio < 0.75 or directionalEfficiency < 0.35 ? "DECELERATING" : velocityRatio > 1.10 and directionalEfficiency > 0.55 ? "ADVANCING" : "HEALTHY"
+
+float valueReference = chartSeconds < 86400 and not na(dayVwap) ? dayVwap : chartSeconds <= 86400 and not na(weekVwap) ? weekVwap : monthVwap
+int valueDirection = na(valueReference) ? 0 : close > valueReference + structureBuffer ? 1 : close < valueReference - structureBuffer ? -1 : 0
+int moveDirection = close > close[momentumLookback] ? 1 : close < close[momentumLookback] ? -1 : 0
+int candidateBiasDirection = marketState == "CONTINUATION" ? primaryStructureDirection : 0
+var int biasDirection = 0
+var int pendingBiasDirection = 0
+var int biasPendingBars = 0
+if barstate.isconfirmed
+    if candidateBiasDirection == 0
+        biasDirection := 0
+        pendingBiasDirection := 0
+        biasPendingBars := 0
+    else if candidateBiasDirection == biasDirection
+        pendingBiasDirection := candidateBiasDirection
+        biasPendingBars := 0
+    else
+        biasPendingBars := candidateBiasDirection == pendingBiasDirection ? biasPendingBars + 1 : 1
+        pendingBiasDirection := candidateBiasDirection
+        if biasPendingBars >= 2
+            biasDirection := candidateBiasDirection
+            biasPendingBars := 0
+
+bool healthyDirectionalMove = moveHealthState == "ADVANCING" or moveHealthState == "HEALTHY"
+int biasConfirmationCount = biasDirection != 0 and htf2Direction != 0 and htf1Direction == biasDirection ? 1 : 0
+biasConfirmationCount += biasDirection != 0 and internalDirection == biasDirection ? 1 : 0
+biasConfirmationCount += biasDirection != 0 and valueDirection == biasDirection ? 1 : 0
+biasConfirmationCount += biasDirection != 0 and healthyDirectionalMove and moveDirection == biasDirection ? 1 : 0
+int biasOppositionCount = biasDirection != 0 and valueDirection == -biasDirection ? 1 : 0
+biasOppositionCount += biasDirection != 0 and healthyDirectionalMove and moveDirection == -biasDirection ? 1 : 0
+string biasAlignmentState = biasDirection == 0 ? "NEUTRAL" : biasConfirmationCount >= 2 and biasOppositionCount == 0 ? "ALIGNED" : "MIXED"
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Magnet zones (destination map)
+// Separate from reaction zones: this ranks where the current auction may seek,
+// never where price should be entered and never as a reaction-zone vote.
+// ─────────────────────────────────────────────────────────────────────────────
+
+var float trackedPrevDayHigh = na
+var float trackedPrevDayLow = na
+var float trackedPrevWeekHigh = na
+var float trackedPrevWeekLow = na
+var float trackedHtf1High = na
+var float trackedHtf1Low = na
+var float trackedPriorCashHigh = na
+var float trackedPriorCashLow = na
+var float trackedOvernightHigh = na
+var float trackedOvernightLow = na
+var float trackedInitialBalanceHigh = na
+var float trackedInitialBalanceLow = na
+var bool prevDayHighSwept = true
+var bool prevDayLowSwept = true
+var bool prevWeekHighSwept = true
+var bool prevWeekLowSwept = true
+var bool htf1HighSwept = true
+var bool htf1LowSwept = true
+var bool priorCashHighSwept = true
+var bool priorCashLowSwept = true
+var bool overnightHighSwept = true
+var bool overnightLowSwept = true
+var bool initialBalanceHighSwept = true
+var bool initialBalanceLowSwept = true
+
+if barstate.isconfirmed
+    if newDayBoundary
+        trackedPrevDayHigh := prevDayHigh
+        trackedPrevDayLow := prevDayLow
+        prevDayHighSwept := false
+        prevDayLowSwept := false
+    if newWeekBoundary
+        trackedPrevWeekHigh := prevWeekHigh
+        trackedPrevWeekLow := prevWeekLow
+        prevWeekHighSwept := false
+        prevWeekLowSwept := false
+    bool newHtf1High = not na(htf1SwingHigh) and (na(trackedHtf1High) or htf1SwingHigh != trackedHtf1High)
+    bool newHtf1Low = not na(htf1SwingLow) and (na(trackedHtf1Low) or htf1SwingLow != trackedHtf1Low)
+    if newHtf1High
+        trackedHtf1High := htf1SwingHigh
+        htf1HighSwept := false
+    if newHtf1Low
+        trackedHtf1Low := htf1SwingLow
+        htf1LowSwept := false
+    if cashSessionStart and supportsCashAuction
+        trackedPriorCashHigh := priorCashHigh
+        trackedPriorCashLow := priorCashLow
+        trackedOvernightHigh := overnightHigh
+        trackedOvernightLow := overnightLow
+        priorCashHighSwept := false
+        priorCashLowSwept := false
+        overnightHighSwept := false
+        overnightLowSwept := false
+        initialBalanceHighSwept := true
+        initialBalanceLowSwept := true
+    bool initialBalanceJustReady = initialBalanceReady and not initialBalanceReady[1]
+    if initialBalanceJustReady
+        trackedInitialBalanceHigh := initialBalanceHigh
+        trackedInitialBalanceLow := initialBalanceLow
+        initialBalanceHighSwept := false
+        initialBalanceLowSwept := false
+    if not na(trackedPrevDayHigh) and high >= trackedPrevDayHigh
+        prevDayHighSwept := true
+    if not na(trackedPrevDayLow) and low <= trackedPrevDayLow
+        prevDayLowSwept := true
+    if not na(trackedPrevWeekHigh) and high >= trackedPrevWeekHigh
+        prevWeekHighSwept := true
+    if not na(trackedPrevWeekLow) and low <= trackedPrevWeekLow
+        prevWeekLowSwept := true
+    if not na(trackedHtf1High) and high >= trackedHtf1High
+        htf1HighSwept := true
+    if not na(trackedHtf1Low) and low <= trackedHtf1Low
+        htf1LowSwept := true
+    if not na(trackedPriorCashHigh) and high >= trackedPriorCashHigh
+        priorCashHighSwept := true
+    if not na(trackedPriorCashLow) and low <= trackedPriorCashLow
+        priorCashLowSwept := true
+    if not na(trackedOvernightHigh) and high >= trackedOvernightHigh
+        overnightHighSwept := true
+    if not na(trackedOvernightLow) and low <= trackedOvernightLow
+        overnightLowSwept := true
+    if not na(trackedInitialBalanceHigh) and high >= trackedInitialBalanceHigh
+        initialBalanceHighSwept := true
+    if not na(trackedInitialBalanceLow) and low <= trackedInitialBalanceLow
+        initialBalanceLowSwept := true
+
+array<float> magnetCandidatePrices = array.new_float()
+array<float> magnetCandidateLegitimacies = array.new_float()
+array<int> magnetCandidateKinds = array.new_int()
+
+if marketState == "RANGE"
+    f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, profilePoc, 30.0, MAGNET_BALANCE, useVolumeProfile)
+    f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, dayVwap, 25.0, MAGNET_BALANCE, useAnchoredValue and intradayContext)
+    f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, weekVwap, 28.0, MAGNET_BALANCE, useAnchoredValue and dailyOrLowerContext)
+
+if marketState == "CONTINUATION" and biasDirection != 0
+    // All initiative destinations share one liquidity family. They compete for
+    // the single active slot; correlated levels never add agreement together.
+    if biasDirection == 1
+        f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, trackedHtf1High, 30.0, MAGNET_LIQUIDITY, not htf1HighSwept)
+        f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, trackedPrevWeekHigh, 28.0, MAGNET_LIQUIDITY, not prevWeekHighSwept)
+        f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, trackedPrevDayHigh, 24.0, MAGNET_LIQUIDITY, not prevDayHighSwept)
+        f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, trackedPriorCashHigh, 26.0, MAGNET_LIQUIDITY, supportsCashAuction and not priorCashHighSwept)
+        f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, trackedOvernightHigh, 25.0, MAGNET_LIQUIDITY, supportsCashAuction and not overnightHighSwept)
+        f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, trackedInitialBalanceHigh, 24.0, MAGNET_LIQUIDITY, supportsCashAuction and not initialBalanceHighSwept)
+    else
+        f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, trackedHtf1Low, 30.0, MAGNET_LIQUIDITY, not htf1LowSwept)
+        f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, trackedPrevWeekLow, 28.0, MAGNET_LIQUIDITY, not prevWeekLowSwept)
+        f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, trackedPrevDayLow, 24.0, MAGNET_LIQUIDITY, not prevDayLowSwept)
+        f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, trackedPriorCashLow, 26.0, MAGNET_LIQUIDITY, supportsCashAuction and not priorCashLowSwept)
+        f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, trackedOvernightLow, 25.0, MAGNET_LIQUIDITY, supportsCashAuction and not overnightLowSwept)
+        f_addMagnetCandidate(magnetCandidatePrices, magnetCandidateLegitimacies, magnetCandidateKinds, trackedInitialBalanceLow, 24.0, MAGNET_LIQUIDITY, supportsCashAuction and not initialBalanceLowSwept)
+
+float bestMagnetPrice = na
+int bestMagnetDirection = 0
+int bestMagnetAgreement = 0
+int bestMagnetKind = 0
+if barstate.isconfirmed and array.size(magnetCandidatePrices) > 0
+    for magnetCandidateIndex = 0 to array.size(magnetCandidatePrices) - 1
+        float candidatePrice = array.get(magnetCandidatePrices, magnetCandidateIndex)
+        int candidateKind = array.get(magnetCandidateKinds, magnetCandidateIndex)
+        int candidateDirection = candidatePrice > close ? 1 : candidatePrice < close ? -1 : 0
+        float distanceAtr = atr > 0 ? math.abs(candidatePrice - close) / atr : 1e20
+        bool candidateRegimeAligned = candidateKind == MAGNET_BALANCE ? marketState == "RANGE" : marketState == "CONTINUATION" and candidateDirection == biasDirection
+        if candidateDirection != 0 and candidateRegimeAligned and distanceAtr >= 0.25 and distanceAtr <= maxDistanceAtr
+            float destinationLegitimacy = array.get(magnetCandidateLegitimacies, magnetCandidateIndex)
+            float stateAlignment = 25.0
+            float pathClearance = f_magnetPathClearance(candidatePrice, candidateDirection)
+            float participationConfirmation = candidateDirection == moveDirection ? math.min(15.0, 5.0 + timeAdjustedParticipation / 1.5 * 10.0) : candidateKind == MAGNET_BALANCE ? 5.0 : 0.0
+            float freshnessReachability = distanceAtr > 4.0 ? math.max(0.0, 10.0 - (distanceAtr - 4.0) * 2.0) : distanceAtr <= 1.5 ? 10.0 : math.max(0.0, 10.0 - (distanceAtr - 1.5) * 4.0)
+            int magnetAgreement = int(math.round(math.min(100.0, destinationLegitimacy + stateAlignment + pathClearance + participationConfirmation + freshnessReachability)))
+            if magnetAgreement > bestMagnetAgreement
+                bestMagnetPrice := candidatePrice
+                bestMagnetDirection := candidateDirection
+                bestMagnetAgreement := magnetAgreement
+                bestMagnetKind := candidateKind
+
+bool magnetResolvedThisBar = false
+bool magnetInvalidated = false
+bool magnetReached = false
+if barstate.isconfirmed and not na(activeMagnet)
+    bool magnetExpired = bar_index - activeMagnet.createdBar > math.min(staleBars, 120)
+    bool balanceStateFailed = activeMagnet.kind == MAGNET_BALANCE and marketState != "RANGE" and directionalEfficiency > 0.45
+    bool initiativeStateFailed = activeMagnet.kind == MAGNET_LIQUIDITY and (marketState == "TRANSITION" or biasDirection != activeMagnet.direction)
+    magnetInvalidated := bar_index > activeMagnet.createdBar and (magnetExpired or balanceStateFailed or initiativeStateFailed)
+    magnetReached := not magnetInvalidated and bar_index > activeMagnet.createdBar and high >= activeMagnet.bottom and low <= activeMagnet.top
+    if magnetInvalidated or magnetReached
+        f_deleteMagnet(activeMagnet)
+        activeMagnet := na
+        magnetResolvedThisBar := true
+
+if barstate.isconfirmed and na(activeMagnet) and not magnetResolvedThisBar and not na(bestMagnetPrice) and bestMagnetAgreement >= magnetMinAgreement
+    float candidateHalfWidth = math.max(syminfo.mintick * 2.0, atr * 0.06)
+    float candidateTop = bestMagnetPrice + candidateHalfWidth
+    float candidateBottom = bestMagnetPrice - candidateHalfWidth
+    color magnetColor = color.rgb(126, 190, 210)
+    bool magnetOverlapsReaction = f_insideReactionZone(bestMagnetPrice)
+    box magnetArea = not magnetOverlapsReaction ? box.new(bar_index, candidateTop, bar_index + 1, candidateBottom, border_color = color.new(magnetColor, 28), border_width = 1, border_style = line.style_dotted, extend = extend.right, bgcolor = color.new(magnetColor, 96)) : na
+    line magnetCenterLine = line.new(bar_index, bestMagnetPrice, bar_index + 1, bestMagnetPrice, color = color.new(magnetColor, 12), width = bestMagnetAgreement >= 80 ? 3 : 2, style = line.style_dotted, extend = extend.right)
+    label magnetTag = label.new(x = bar_index + 14, y = bestMagnetPrice, text = "MAGNET", color = color.new(color.black, 100), textcolor = color.new(magnetColor, 4), style = label.style_label_left, size = size.tiny)
+    activeMagnet := MagnetZone.new(candidateTop, candidateBottom, bestMagnetPrice, bestMagnetDirection, bestMagnetAgreement, bestMagnetKind, bar_index, magnetArea, magnetCenterLine, magnetTag)
+
+if barstate.isconfirmed and not na(activeMagnet)
+    color magnetColor = color.rgb(126, 190, 210)
+    bool magnetOverlapsReaction = f_insideReactionZone(activeMagnet.center)
+    if magnetOverlapsReaction and not na(activeMagnet.area)
+        box.delete(activeMagnet.area)
+        activeMagnet.area := na
+    else if not magnetOverlapsReaction and na(activeMagnet.area)
+        activeMagnet.area := box.new(activeMagnet.createdBar, activeMagnet.top, bar_index + 1, activeMagnet.bottom, border_color = color.new(magnetColor, 28), border_width = 1, border_style = line.style_dotted, extend = extend.right, bgcolor = color.new(magnetColor, 96))
+    if na(activeMagnet.centerLine)
+        activeMagnet.centerLine := line.new(activeMagnet.createdBar, activeMagnet.center, bar_index + 1, activeMagnet.center, color = color.new(magnetColor, 12), width = activeMagnet.agreement >= 80 ? 3 : 2, style = line.style_dotted, extend = extend.right)
+    if na(activeMagnet.tag)
+        activeMagnet.tag := label.new(x = bar_index + 14, y = activeMagnet.center, text = "MAGNET", color = color.new(color.black, 100), textcolor = color.new(magnetColor, 4), style = label.style_label_left, size = size.tiny)
+    else
+        label.set_xy(activeMagnet.tag, bar_index + 14, activeMagnet.center)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Minimal diagnostics
+// ─────────────────────────────────────────────────────────────────────────────
+
+plot(array.size(clusterCenters), "Qualified clusters", display = display.data_window)
+plot(array.size(levelPrices), "Eligible levels", display = display.data_window)
+plot(profilePoc, "Rolling profile POC", display = display.data_window)
+plot(biasDirection, "Context bias direction", display = display.data_window)
+plot(moveHealth, "Move health", display = display.data_window)
+
+var table statusTable = table.new(position.top_right, 2, 5, bgcolor = color.new(color.rgb(15, 18, 21), 8), border_color = color.new(color.rgb(88, 96, 104), 68), border_width = 1)
+if barstate.islast
+    color panel = color.new(color.rgb(15, 18, 21), 8)
+    color primaryText = color.rgb(225, 228, 231)
+    color mutedText = color.rgb(145, 153, 160)
+    for clearRow = 0 to 4
+        table.cell(statusTable, 0, clearRow, "", bgcolor = color.new(color.black, 100))
+        table.cell(statusTable, 1, clearRow, "", bgcolor = color.new(color.black, 100))
+    if showStatus
+        int statusRow = 0
+        table.cell(statusTable, 0, statusRow, "ACM FLOW", text_color = primaryText, text_size = size.tiny, bgcolor = panel, text_halign = text.align_left)
+        table.cell(statusTable, 1, statusRow, "V2 · " + VERSION, text_color = color.rgb(202, 174, 108), text_size = size.tiny, bgcolor = panel, text_halign = text.align_right)
+        statusRow += 1
+        string biasText = biasDirection == 1 ? "BULL " + biasAlignmentState : biasDirection == -1 ? "BEAR " + biasAlignmentState : marketState == "TRANSITION" ? "TRANSITION" : "NEUTRAL"
+        color biasColor = biasDirection == 1 ? color.rgb(47, 139, 132) : biasDirection == -1 ? color.rgb(207, 101, 82) : mutedText
+        table.cell(statusTable, 0, statusRow, "BIAS", text_color = mutedText, text_size = size.tiny, bgcolor = panel, text_halign = text.align_left)
+        table.cell(statusTable, 1, statusRow, biasText, text_color = biasColor, text_size = size.tiny, bgcolor = panel, text_halign = text.align_right)
+        statusRow += 1
+        table.cell(statusTable, 0, statusRow, "STATE", text_color = mutedText, text_size = size.tiny, bgcolor = panel, text_halign = text.align_left)
+        table.cell(statusTable, 1, statusRow, marketState, text_color = marketState == "TRANSITION" ? color.rgb(202, 174, 108) : primaryText, text_size = size.tiny, bgcolor = panel, text_halign = text.align_right)
+        statusRow += 1
+        table.cell(statusTable, 0, statusRow, "HEALTH", text_color = mutedText, text_size = size.tiny, bgcolor = panel, text_halign = text.align_left)
+        table.cell(statusTable, 1, statusRow, moveHealthState + " " + str.tostring(moveHealth), text_color = primaryText, text_size = size.tiny, bgcolor = panel, text_halign = text.align_right)
+        statusRow += 1
+        string destinationText = na(activeMagnet) ? "NONE" : str.tostring(activeMagnet.center, format.mintick)
+        table.cell(statusTable, 0, statusRow, "DESTINATION", text_color = mutedText, text_size = size.tiny, bgcolor = panel, text_halign = text.align_left)
+        table.cell(statusTable, 1, statusRow, destinationText, text_color = na(activeMagnet) ? mutedText : color.rgb(126, 190, 210), text_size = size.tiny, bgcolor = panel, text_halign = text.align_right)

@@ -1,0 +1,248 @@
+{
+  "research_contract_version": "0.1.0",
+  "purpose": "Offline causal validation of ACMFlow V2 reaction zones; no order routing",
+  "data_root": "data/GLBX.MDP3_ohlcv-1m_nqc0_mnqc0_2020-01-01_2026-06-17",
+  "es_data_root": "data/GLBX.MDP3_ohlcv-1m_esc0_mesc0_2020-01-01_2026-06-17",
+  "data_contract": {
+    "dataset": "GLBX.MDP3",
+    "schema": "ohlcv-1m",
+    "symbology": "Databento front-month continuous c.0",
+    "roll_policy": "reset causal features and expire live zones before instrument_id changes",
+    "session_labels": "America/New_York RTH 09:30-16:00; all other source bars ETH"
+  },
+  "splits": {
+    "development": {
+      "start": "2020-01-01",
+      "end": "2025-01-01"
+    },
+    "holdout": {
+      "start": "2025-01-01",
+      "end": "2026-06-17",
+      "status": "contaminated by prior workspace research; excluded from final edge claims"
+    }
+  },
+  "final_holdout_requirement": "Previously unused NQ data from 2015-01-01 through 2020-01-01; MNQ is excluded from this historical gate because it launched on 2019-05-06. A future post-2026-06-17 holdout requires both NQ and MNQ.",
+  "contracts": {
+    "NQ.c.0": {
+      "tick_size": 0.25,
+      "point_value": 20.0,
+      "commission_round_turn": 4.5
+    },
+    "MNQ.c.0": {
+      "tick_size": 0.25,
+      "point_value": 2.0,
+      "commission_round_turn": 1.5
+    }
+  },
+  "execution": {
+    "baseline_slippage_ticks_per_side": 2.0,
+    "stress_slippage_ticks_per_side": 4.0,
+    "same_bar_policy": "stop_first",
+    "first_touch_bar_target_policy": "do_not_credit"
+  },
+  "evaluation": {
+    "max_horizon_bars": 240,
+    "target_r": 1.0,
+    "stop_buffer_ticks": 1.0
+  },
+  "detector": {
+    "atr_length": 14,
+    "structure_lookback": 20,
+    "displacement_min_body_atr": 1.0,
+    "displacement_close_extreme_fraction": 0.75,
+    "origin_lookback_bars": 5,
+    "failed_auction_min_wick_atr": 0.5,
+    "max_zone_width_atr": 1.5
+  },
+  "benchmark_trials": [
+    {
+      "name": "displacement_baseline",
+      "family": "displacement_origin",
+      "overrides": {}
+    },
+    {
+      "name": "displacement_body_0.8",
+      "family": "displacement_origin",
+      "overrides": {"displacement_min_body_atr": 0.8}
+    },
+    {
+      "name": "displacement_body_1.2",
+      "family": "displacement_origin",
+      "overrides": {"displacement_min_body_atr": 1.2}
+    },
+    {
+      "name": "displacement_close_0.65",
+      "family": "displacement_origin",
+      "overrides": {"displacement_close_extreme_fraction": 0.65}
+    },
+    {
+      "name": "displacement_close_0.85",
+      "family": "displacement_origin",
+      "overrides": {"displacement_close_extreme_fraction": 0.85}
+    },
+    {
+      "name": "displacement_lookback_40",
+      "family": "displacement_origin",
+      "overrides": {"structure_lookback": 40}
+    },
+    {
+      "name": "failed_auction_baseline",
+      "family": "failed_auction",
+      "overrides": {}
+    },
+    {
+      "name": "failed_auction_wick_0.35",
+      "family": "failed_auction",
+      "overrides": {"failed_auction_min_wick_atr": 0.35}
+    },
+    {
+      "name": "failed_auction_wick_0.75",
+      "family": "failed_auction",
+      "overrides": {"failed_auction_min_wick_atr": 0.75}
+    },
+    {
+      "name": "failed_auction_lookback_40",
+      "family": "failed_auction",
+      "overrides": {"structure_lookback": 40}
+    },
+    {
+      "name": "failed_auction_lookback_60",
+      "family": "failed_auction",
+      "overrides": {"structure_lookback": 60}
+    },
+    {
+      "name": "failed_auction_width_1.0",
+      "family": "failed_auction",
+      "overrides": {"max_zone_width_atr": 1.0}
+    }
+  ],
+  "opening_inventory_trials": [
+    {
+      "name": "opening_inventory_baseline",
+      "overrides": {}
+    },
+    {
+      "name": "opening_inventory_stretch_0.50",
+      "overrides": {"stretch_mult": 0.5}
+    },
+    {
+      "name": "opening_inventory_stretch_0.80",
+      "overrides": {"stretch_mult": 0.8}
+    },
+    {
+      "name": "opening_inventory_efficiency_0.45",
+      "overrides": {"efficiency_min": 0.45}
+    },
+    {
+      "name": "opening_inventory_efficiency_0.65",
+      "overrides": {"efficiency_min": 0.65}
+    },
+    {
+      "name": "opening_inventory_close_0.75",
+      "overrides": {"close_location_extreme": 0.75}
+    },
+    {
+      "name": "opening_inventory_close_0.85",
+      "overrides": {"close_location_extreme": 0.85}
+    },
+    {
+      "name": "opening_inventory_sweep_0.02",
+      "overrides": {"sweep_mult": 0.02}
+    },
+    {
+      "name": "opening_inventory_sweep_0.05",
+      "overrides": {"sweep_mult": 0.05}
+    }
+  ],
+  "opening_inventory_detector": {
+    "stretch_mult": 0.65,
+    "efficiency_min": 0.55,
+    "close_location_extreme": 0.8,
+    "sweep_mult": 0.03,
+    "es_confirm_ratio": 0.7
+  },
+  "opening_gap_trials": [
+    {"name": "opening_gap_baseline", "overrides": {}},
+    {"name": "opening_gap_size_0.10", "overrides": {"gap_min_range": 0.1}},
+    {"name": "opening_gap_size_0.30", "overrides": {"gap_min_range": 0.3}},
+    {"name": "opening_gap_extension_0.02", "overrides": {"extension_min_range": 0.02}},
+    {"name": "opening_gap_extension_0.08", "overrides": {"extension_min_range": 0.08}},
+    {"name": "opening_gap_rejection_0.35", "overrides": {"rejection_fraction": 0.35}},
+    {"name": "opening_gap_rejection_0.65", "overrides": {"rejection_fraction": 0.65}}
+  ],
+  "opening_gap_detector": {
+    "gap_min_range": 0.2,
+    "extension_min_range": 0.05,
+    "rejection_fraction": 0.5
+  },
+  "compression_release_trials": [
+    {"name": "compression_release_baseline", "overrides": {}},
+    {"name": "compression_release_compression_0.55", "overrides": {"compression_mult": 0.55}},
+    {"name": "compression_release_compression_0.75", "overrides": {"compression_mult": 0.75}},
+    {"name": "compression_release_es_lead_0.25", "overrides": {"es_lead_mult": 0.25}},
+    {"name": "compression_release_es_lead_0.45", "overrides": {"es_lead_mult": 0.45}},
+    {"name": "compression_release_nq_lag_0.45", "overrides": {"nq_lag_mult": 0.45}},
+    {"name": "compression_release_nq_lag_0.65", "overrides": {"nq_lag_mult": 0.65}},
+    {"name": "compression_release_width_0.05", "overrides": {"zone_width_fraction": 0.05}},
+    {"name": "compression_release_width_0.15", "overrides": {"zone_width_fraction": 0.15}}
+  ],
+  "compression_release_detector": {
+    "compression_mult": 0.65,
+    "es_lead_mult": 0.35,
+    "nq_lag_mult": 0.55,
+    "zone_width_fraction": 0.1,
+    "breakout_end_minute": 690
+  },
+  "repeated_reaction_trials": [
+    {"name": "repeated_reaction_baseline", "overrides": {}},
+    {"name": "repeated_reaction_pivot_3", "overrides": {"pivot_strength": 3}},
+    {"name": "repeated_reaction_pivot_8", "overrides": {"pivot_strength": 8}},
+    {"name": "repeated_reaction_response_1.0", "overrides": {"response_atr": 1.0}},
+    {"name": "repeated_reaction_response_2.0", "overrides": {"response_atr": 2.0}},
+    {"name": "repeated_reaction_tolerance_0.15", "overrides": {"cluster_tolerance_atr": 0.15}},
+    {"name": "repeated_reaction_tolerance_0.35", "overrides": {"cluster_tolerance_atr": 0.35}},
+    {"name": "repeated_reaction_min_3", "overrides": {"min_reactions": 3}},
+    {"name": "repeated_reaction_width_0.10", "overrides": {"zone_width_atr": 0.1}},
+    {"name": "repeated_reaction_width_0.30", "overrides": {"zone_width_atr": 0.3}}
+  ],
+  "repeated_reaction_detector": {
+    "atr_length": 14,
+    "pivot_strength": 5,
+    "response_horizon": 20,
+    "response_atr": 1.5,
+    "cluster_tolerance_atr": 0.25,
+    "min_reactions": 2,
+    "min_separation_bars": 60,
+    "max_age_bars": 10000,
+    "zone_width_atr": 0.2
+  },
+  "downside_drive_zone_trials": [
+    {"name": "downside_drive_zone_baseline", "overrides": {}},
+    {"name": "downside_drive_zone_move_100", "overrides": {"move_threshold": -100.0}},
+    {"name": "downside_drive_zone_move_150", "overrides": {"move_threshold": -150.0}},
+    {"name": "downside_drive_zone_range_160", "overrides": {"range_threshold": 160.0}},
+    {"name": "downside_drive_zone_range_230", "overrides": {"range_threshold": 230.0}},
+    {"name": "downside_drive_zone_width_0.05", "overrides": {"zone_width_atr": 0.05}},
+    {"name": "downside_drive_zone_width_0.15", "overrides": {"zone_width_atr": 0.15}},
+    {"name": "downside_drive_zone_min_5", "overrides": {"min_width_points": 5.0}},
+    {"name": "downside_drive_zone_max_40", "overrides": {"max_width_points": 40.0}}
+  ],
+  "downside_drive_zone_detector": {
+    "move_threshold": -121.55,
+    "range_threshold": 194.85,
+    "daily_atr_length": 14,
+    "zone_width_atr": 0.1,
+    "min_width_points": 8.0,
+    "max_width_points": 30.0
+  },
+  "downside_drive_optimization": {
+    "validation_years": [2022, 2023, 2024],
+    "minimum_combined_training_touches": 40,
+    "zone_width_atr": [0.1, 0.15],
+    "max_width_points": [30.0, 40.0],
+    "entry_penetration_fraction": [0.0, 0.25, 0.5],
+    "target_r": [0.75, 1.0, 1.25],
+    "stop_buffer_ticks": [1.0, 2.0],
+    "max_horizon_bars": [120, 240]
+  }
+}
