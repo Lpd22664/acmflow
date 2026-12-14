@@ -3,9 +3,10 @@
 from datetime import datetime, timedelta
 from math import isfinite
 
-from .core import eligible, rank
+from .core import eligible, hours, rank
 
 CLASSIC = "Classic"
+LATE = "Range Break"
 FIRST = "First Break"
 DEFAULTS = {
     "open_rvol": 1.5,
@@ -17,7 +18,7 @@ DEFAULTS = {
 }
 PROFILES = {
     CLASSIC: {"engine": "classic", "description": "Momentum · original ranking"},
-    FIRST: {"engine": "break", "description": "First 5m range · both sides", **DEFAULTS},
+    FIRST: {"engine": "break", "description": "09:35–10:30 ET · opening 5m", **DEFAULTS},
     "First Break · Selective": {
         "engine": "break",
         "description": "2× volume · 0.3 ATR",
@@ -25,6 +26,15 @@ PROFILES = {
         "open_rvol": 2,
         "break_rvol": 2,
         "width_atr": 0.3,
+    },
+    LATE: {
+        "engine": "range",
+        "description": "10:30 ET onwards · 20m range",
+        **DEFAULTS,
+        "gap_atr": 1.0,
+        "open_rvol": 1.3,
+        "width_atr": 0.35,
+        "near_atr": 0.08,
     },
 }
 ACTIVE = ("Watch", "Triggered")
@@ -57,7 +67,10 @@ def opening_ok(q, rules):
         and q["open"] >= 5
         and q["adv"] >= 20e6
         and q["atr"] > 0
-        and abs(q["open"] - q["previous"]) <= rules["gap_atr"] * q["atr"] + 1e-9
+        and (
+            rules.get("engine") == "range"
+            or abs(q["open"] - q["previous"]) <= rules["gap_atr"] * q["atr"] + 1e-9
+        )
         and 0 < q["high5"] - q["low5"] <= rules["width_atr"] * q["atr"] + 1e-9
         and q["opening_rvol"] >= rules["open_rvol"]
     )
@@ -65,8 +78,21 @@ def opening_ok(q, rules):
 
 def evaluate(q, old, end, rules):
     """One fresh observation. Prior extremes exclude the current minute and the opening bar."""
-    if not (9, 35) <= (end.hour, end.minute) < (10, 30):
+    if rules["engine"] == "range":
+        session = hours(end.date())
+        if not session or not session[0] + timedelta(hours=1) <= end < session[1] - timedelta(
+            minutes=10
+        ):
+            return None
+        cutoff = session[1] - timedelta(minutes=10)
+        if old:
+            q = dict(q, high5=old["high5"], low5=old["low5"], opening_rvol=old["opening_rvol"])
+        if abs(q["price"] - q["previous"]) > rules["gap_atr"] * q["atr"]:
+            return None
+    elif not (9, 35) <= (end.hour, end.minute) < (10, 30):
         return None
+    else:
+        cutoff = end.replace(hour=10, minute=30)
     if not opening_ok(q, rules) or q["price"] < 5 or q["stale"]:
         return None
     if not all(isfinite(q[k]) for k in ("bid", "ask", "price", "vwap", "sector_rs", "rvol")):
@@ -105,7 +131,6 @@ def evaluate(q, old, end, rules):
             age=int((end - datetime.fromisoformat(result["first_seen"])).total_seconds() // 60),
         )
 
-    cutoff = end.replace(hour=10, minute=30)
     if old and end >= datetime.fromisoformat(old["expires"]):
         return state("Expired", "Time limit", old["expires"])
     executable = ask if sign == 1 else bid
@@ -154,6 +179,13 @@ def advance(observations, previous, end, rules, filters):
     prior = {q["symbol"]: q for q in previous.get("rows", []) if q.get("state") in ACTIVE}
     history = list(previous.get("history", []))
     retired = {event["symbol"] for event in history if event["state"] not in ACTIVE}
+    if rules.get("engine") == "range":
+        retired = {
+            e["symbol"]
+            for e in history
+            if e["state"] not in ACTIVE
+            and end - datetime.fromisoformat(e["stamp"]) < timedelta(minutes=21)
+        }
     evaluated = []
     for q in observations:
         s = q["symbol"]

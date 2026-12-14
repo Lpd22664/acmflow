@@ -272,3 +272,88 @@ def test_replay_compares_same_tape_with_lag():
     assert result["Classic"]["target"] == 1
     assert result["Classic + 15m delay"]["timeout"] == 1
     assert replay(tape(), 25)["results"]["First Break / Triggered"]["stop"] == 1
+
+
+def test_range_break_frozen_boundary_and_clock():
+    rules = PROFILES["Range Break"]
+    end = START.replace(hour=11, minute=30)
+    raw = bars(end - 21 * MIN, 21)
+    raw[0]["h"] = 50.21
+    for b in raw[-5:]:
+        b["v"] = 200
+    meta = {"symbol": "TEST", "previous": 50, "adv": 50e6, "atr": 1, "common": True}
+    q = opening.range_observation(meta, raw, end)
+    q.update(bid=50.15, ask=50.17, sector_rs=0.2)
+    assert q["rvol"] == 2
+    watch = evaluate(q, None, end, rules)
+    assert watch["state"] == "Watch" and watch["level"] == 50.21
+    raw.extend(bars(end, 1, 300, 50.24))
+    next_q = opening.range_observation(meta, raw, end + MIN)
+    next_q.update(bid=50.23, ask=50.25, sector_rs=0.2)
+    assert next_q["high5"] == 50.2
+    trigger = evaluate(next_q, watch, end + MIN, rules)
+    assert trigger["state"] == "Triggered" and trigger["level"] == 50.21
+    assert evaluate(next_q, None, end + MIN, rules) is None
+    assert opening.range_observation(meta, raw[2:], end + MIN) is None
+    assert not evaluate(q, None, end.replace(hour=10, minute=29), rules)
+    assert evaluate(q, None, end.replace(hour=10), rules)
+    assert evaluate(q, None, end.replace(hour=15, minute=49), rules)
+    assert not evaluate(q, None, end.replace(hour=15, minute=50), rules)
+    assert not evaluate(q, None, datetime(2026, 11, 27, 12, 50, tzinfo=ET), rules)
+
+
+@pytest.mark.asyncio
+async def test_range_demo_and_custom(tmp_path):
+    app = Desk(tmp_path, tmp_path / "vault", demo=True)
+    async with app.run_test() as pilot:
+        await pilot.press("s", "r", "a", "n", "g", "e", "enter")
+        assert app.profile == "Range Break" and app.quotes["DEMO"]["state"] == "Watch"
+        await pilot.press("r")
+        assert app.quotes["DEMO"]["state"] == "Triggered"
+        await pilot.press("f")
+        app.screen.query_one("#name", Input).value = "Midday"
+        app.screen.query_one("#name", Input).focus()
+        await pilot.press("enter")
+        assert app.rolling and app.profile == "Midday"
+
+
+@pytest.mark.asyncio
+async def test_range_feed_rescans_outside_morning_pool(tmp_path):
+    market = Market(tmp_path / "daily", True)
+    market.keys = {"APCA-API-KEY-ID": "test"}
+    now = START.replace(hour=11, minute=30, second=7)
+    feed = OpeningFeed(market, lambda: now)
+    feed.day = now.date()
+    feed.pool = {"SPY"}
+    feed.baselines = {
+        s: {
+            "symbol": s,
+            "sector": "Technology services",
+            "common": s == "TEST",
+            "atr": 1,
+            "previous": 50,
+            "adv": 50e6,
+            "etf": "XLK",
+        }
+        for s in ("TEST", "SPY", "XLK")
+    }
+
+    async def samples(symbols, start, end):
+        result = {s: bars(start, 21, price=50) for s in symbols}
+        result["TEST"] = bars(start, 21)
+        for b in result["TEST"][-5:]:
+            b["v"] = 200
+        return result
+
+    async def quotes(path, **params):
+        return {"quotes": {"TEST": {"t": now.isoformat(), "bp": 50.15, "ap": 50.17}}}
+
+    feed.bars = samples
+    feed.get = quotes
+    try:
+        data = await feed.scan({}, PROFILES["Range Break"], {}, lambda _: None)
+        assert data["rows"][0]["symbol"] == "TEST"
+        assert data["rows"][0]["rvol"] == 2
+        assert data["rows"][0]["rolling"]
+    finally:
+        await market.client.aclose()

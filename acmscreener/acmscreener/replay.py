@@ -11,7 +11,7 @@ from statistics import fmean
 
 from .core import ET, eligible, hours, rank, score
 from .market import discover
-from .opening import SECTORS, observe
+from .opening import SECTORS, observe, range_observation
 from .profiles import CLASSIC, PROFILES, advance
 
 MINUTE = timedelta(minutes=1)
@@ -75,16 +75,19 @@ def replay_day(day, source):
             current[s] = r
             if r["bid"] and r["ask"]:
                 tape[end, s] = float(r["bid"]), float(r["ask"])
-            if count < 60:
+            if end < session[1] - 10 * MINUTE and r.get("o"):
                 series[s].append(
                     {
                         "t": (end - MINUTE).isoformat(),
                         **{k: float(r[k]) for k in ("o", "h", "l", "c", "v", "vw")},
                     }
                 )
-                if count >= 5 and r["mean5"]:
+                if count >= 60:
+                    series[s] = series[s][-21:]
+                if 5 <= count < 60 and r["mean5"]:
                     means[s][count - 5] = float(r["mean5"])
-        if not 5 <= count < 60:
+        rolling = count >= 60
+        if count < 5 or end >= session[1] - 10 * MINUTE:
             continue
         data = {}
         for s, r in current.items():
@@ -104,7 +107,11 @@ def replay_day(day, source):
                 )
                 if not meta["atr"] > 0 or meta["adv"] < 20e6 or meta["etf"] not in SECTORS:
                     continue
-            q = observe(meta, series[s], start, end)
+            q = (
+                range_observation(meta, series[s], end)
+                if rolling
+                else observe(meta, series[s], start, end)
+            )
             if q:
                 data[s] = q
         observations = []
@@ -123,19 +130,20 @@ def replay_day(day, source):
             )
             observations.append(q)
         # All controls receive the same eligible observations. Isolate Classic's in-place scoring.
-        legacy = classic([q.copy() for q in observations])
-        emit(CLASSIC, legacy, end)
-        emit("Classic + 15m delay", legacy, end + 15 * MINUTE)
-        emit(
-            "Opening volume",
-            sorted(
-                (q for q in observations if q["opening_rvol"] >= 1.5),
-                key=lambda q: (-q["opening_rvol"], q["symbol"]),
-            )[:20],
-            end,
-        )
+        if not rolling:
+            legacy = classic([q.copy() for q in observations])
+            emit(CLASSIC, legacy, end)
+            emit("Classic + 15m delay", legacy, end + 15 * MINUTE)
+            emit(
+                "Opening volume",
+                sorted(
+                    (q for q in observations if q["opening_rvol"] >= 1.5),
+                    key=lambda q: (-q["opening_rvol"], q["symbol"]),
+                )[:20],
+                end,
+            )
         for name, rules in PROFILES.items():
-            if rules["engine"] != "break":
+            if rules["engine"] != ("range" if rolling else "break"):
                 continue
             rows, history = advance(observations, states.get(name, {}), end, rules, {})
             states[name] = {"rows": rows, "history": history, "day": str(day)}

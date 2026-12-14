@@ -19,7 +19,7 @@ from .demo import demo_scan
 from .market import Market
 from .opening import OpeningFeed
 from .palette import Palette, noctalia_path, read_noctalia
-from .profiles import CLASSIC, DEFAULTS, FIRST, PROFILES, shortlist
+from .profiles import CLASSIC, DEFAULTS, FIRST, LATE, PROFILES, shortlist
 from .research import SYMBOL, VAULT, Store, atomic
 from .views import (
     PAGES,
@@ -160,7 +160,11 @@ class Desk(App):
 
     @property
     def break_mode(self):
-        return self.rules["engine"] == "break"
+        return self.rules["engine"] != "classic"
+
+    @property
+    def rolling(self):
+        return self.rules["engine"] == "range"
 
     @property
     def screen_file(self):
@@ -220,9 +224,10 @@ class Desk(App):
 
     def remove_profile(self, choice):
         if choice == 1 and self.profile not in PROFILES:
+            target = LATE if self.rolling else FIRST
             del self.profiles[self.profile]
             self.store.put("profiles", {n: r for n, r in self.profiles.items() if n not in PROFILES})
-            self.choose_profile(FIRST)
+            self.choose_profile(target)
 
     def signal_history(self):
         entries = self.data.get("history", [])
@@ -232,7 +237,7 @@ class Desk(App):
         ]
         self.push_screen(
             Menu(
-                "FIRST BREAK   /   " + self.data.get("day", "") + "  ET",
+                self.profile.upper() + "   /   " + self.data.get("day", "") + "  ET",
                 items or ["No transitions recorded"],
             )
         )
@@ -349,7 +354,7 @@ class Desk(App):
             if self.break_mode:
                 new = [e["symbol"] for e in data["history"][old_count:] if e["state"] == "Triggered"]
                 if new:
-                    self.notify("First Break · " + ", ".join(new), timeout=8)
+                    self.notify(self.profile + " · " + ", ".join(new), timeout=8)
             self.stale = False
             self.last_error = ""
         except asyncio.CancelledError:
@@ -645,7 +650,7 @@ class Desk(App):
             self.targets["strip"] = [(0, strip.cell_len, "s")]
             if self.break_mode and width >= 108:
                 strip.append(
-                    f"{self.rules['open_rvol']:g}× open  ·  {self.rules['near_atr']:g} ATR to level  ·  ",
+                    f"{self.rules['open_rvol']:g}× {'pace' if self.rolling else 'open'}  ·  {self.rules['near_atr']:g} ATR to level  ·  ",
                     palette.primary,
                 )
             if self.preset:
@@ -689,14 +694,21 @@ class Desk(App):
             elif q or report:
                 content = inspector(palette, q, report, self.watch.get(s), self.stale)
             elif self.page == 0 and self.break_mode:
-                content = Text("FIRST BREAK\n", "bold " + palette.heading)
-                block(palette, content, "Watch window", "09:35–10:30 ET · first five-minute range")
+                content = Text(self.profile.upper() + "\n", "bold " + palette.heading)
+                block(
+                    palette,
+                    content,
+                    "Watch window",
+                    "10:30 ET to 10 min before close · rolling 20m"
+                    if self.rolling
+                    else "09:35–10:30 ET · first five-minute range",
+                )
                 block(
                     palette,
                     content,
                     "Rules",
-                    f"Opening ≥ {self.rules['open_rvol']:g}× volume\n"
-                    f"Range ≤ {self.rules['width_atr']:g} ATR · gap ≤ {self.rules['gap_atr']:g} ATR\n"
+                    f"Watch ≥ {self.rules['open_rvol']:g}× volume\n"
+                    f"Range ≤ {self.rules['width_atr']:g} ATR · {'move' if self.rolling else 'gap'} ≤ {self.rules['gap_atr']:g} ATR\n"
                     f"Within {self.rules['near_atr']:g} ATR · break ≥ {self.rules['break_rvol']:g}×",
                 )
                 block(palette, content, "Controls", "S  Profiles    F  Edit and save\nL  Signal history")
@@ -1074,10 +1086,16 @@ class Desk(App):
                 self.notify("Choose a new profile name", severity="warning")
                 return
             rules = {k: filters.pop(k) for k in DEFAULTS}
-            name = name or (self.profile if self.profile not in PROFILES else "Custom First Break")
+            name = name or (
+                self.profile
+                if self.profile not in PROFILES
+                else "Custom Range Break"
+                if self.rolling
+                else "Custom First Break"
+            )
             self.profiles[name] = dict(
                 rules,
-                engine="break",
+                engine=self.rules["engine"],
                 description="Saved · " + filters.get("side", "both sides"),
                 filters=filters,
             )

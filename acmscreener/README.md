@@ -21,14 +21,15 @@ From the Screener tab press **S** to select a profile. The desk remembers your c
 | Classic | Existing momentum shortlist and score | Delayed public scan |
 | First Break | 1.5× opening and confirmation volume, opening range ≤ 0.4 ATR | Alpaca SIP |
 | First Break · Selective | 2× for both volume tests, range ≤ 0.3 ATR | Alpaca SIP |
+| Range Break | Rolling 20-minute consolidation and rising volume from 10:30 ET | Alpaca SIP |
 
-**F** edits First Break thresholds, side, sector, liquidity and price filters. Enter a new name to save a copy. Reusing a custom name updates it. A blank name on a built-in creates or updates Custom First Break. **D** removes the selected custom profile after confirmation. Built-ins are protected. Classic keeps its existing **P** presets and **F** filters. Clear a multi-selection with Esc before switching.
+**F** edits breakout thresholds, side, sector, liquidity and price filters. Enter a new name to save a copy. Reusing a custom name updates it. A blank name on a built-in creates or updates Custom First Break. **D** removes the selected custom profile after confirmation. Built-ins are protected. Classic keeps its existing **P** presets and **F** filters. Clear a multi-selection with Esc before switching.
 
 ### Live setup
 
-Use the same environment variables or settings file as the Classic Alpaca overlay below. Live First Break requires access to **real-time SIP** minute bars and quotes, including historical bars. It polls the read-only Alpaca stocks API and never sends orders. IEX-only access, `--public`, `--offline` and delayed data cannot issue First Break alerts. No subscription is purchased by the app.
+Use the same environment variables or settings file as the Classic Alpaca overlay below. Both breakout strategies require access to **real-time SIP** minute bars and quotes, including historical bars. It polls the read-only Alpaca stocks API and never sends orders. IEX-only access, `--public`, `--offline` and delayed data cannot issue breakout alerts. No subscription is purchased by the app.
 
-Select the profile before 09:30 ET. From 04:00 on trading days it prepares the prior 20 sessions and 14 mornings of volume history. This can take several minutes on a broad universe. The first run each day caches baselines in `~/.cache/acmscreener/opening/baselines.json`. Remove just that cache file and restart to reload a changed universe during the same session.
+For First Break, select the profile before 09:30 ET. From 04:00 on trading days it prepares the prior 20 sessions and 14 mornings of volume history. This can take several minutes on a broad universe. The first run each day caches baselines in `~/.cache/acmscreener/opening/baselines.json`. Remove just that cache file and restart to reload a changed universe during the same session.
 
 By default TradingView supplies US common-share membership (including its $5 floor), names, sectors and cap. Discovery bypasses the Classic mover shortlist. Sector-to-ETF assignments are approximations. Unmapped sectors are excluded. For a curated universe or when the public endpoint is unavailable, supply `~/.config/acmscreener/universe.csv` containing US common shares with these columns. The file replaces discovery. The ETF override, name and cap in dollars are optional. The example illustrates the format.
 
@@ -36,6 +37,14 @@ By default TradingView supplies US common-share membership (including its $5 flo
 symbol,sector,etf,name,cap
 AAPL,Information Technology,XLK,Apple,
 ```
+
+### Range Break rules
+
+Press **S**, type **range** and press Enter at or after 10:30 ET. This profile runs until ten minutes before the scheduled US market close, usually 15:50 ET. The switch is manual. It can start midway through a session with no morning scan. It loads the same daily liquidity and ATR history and checks all eligible shares every minute.
+
+The prior 20 complete minutes define the high and low. The latest minute is excluded from that range. A Watch requires a range at most 0.35 ATR wide, price within 0.08 ATR of an unbroken edge, and a move of at most one ATR from the previous close. Volume per minute over the latest five minutes must reach 1.3× the pace of the preceding 15 minutes. The latest 20-minute VWAP and return relative to the sector ETF must agree on direction.
+
+The boundary freezes at Watch. A first close through it needs 1.5× volume pace and a fresh quote within the extension limit. The same spread, expiry and failed-break controls as First Break apply. After retirement a symbol must wait 21 minutes for a new range. These thresholds are experimental.
 
 ### First Break rules
 
@@ -50,7 +59,7 @@ These thresholds are unvalidated research hypotheses. The opening-volume idea dr
 
 ### Historical comparison
 
-Run `python -m acmscreener.replay observations.csv --bps 5` on timestamp-ordered minute observations. No historical dataset is bundled. Use one row per symbol and minute from 09:31 through 11:15 ET, including SPY and each referenced sector ETF. Supply a point-in-time common-share universe, including delistings. All values must be available at the indicated time and on a consistent split basis.
+Run `python -m acmscreener.replay observations.csv --bps 5` on timestamp-ordered minute observations. No historical dataset is bundled. Use one row per symbol and minute from 09:31 through 11:15 ET for the morning comparison or through the close for Range Break, including SPY and each referenced sector ETF. Supply a point-in-time common-share universe, including delistings. All values must be available at the indicated time and on a consistent split basis.
 
 ```csv
 end,symbol,o,h,l,c,v,vw,bid,ask,previous,adv,atr,mean5,etf,typical
@@ -58,7 +67,7 @@ end,symbol,o,h,l,c,v,vw,bid,ask,previous,adv,atr,mean5,etf,typical
 
 * `end` is the offset-aware ISO minute **end**, e.g. `2026-12-07T09:35:00-05:00`. The six bar fields are open, high, low, close, shares and minute VWAP. Supply fresh bid and ask samples as of that end. Blank quotes are missing.
 * `previous` is the prior close. For equities include prior dollar ADV20, ATR14, `mean5` (same-clock historical five-minute volume mean from 09:35 onwards) and sector ETF. Optional `typical` is price times 30-day average volume and defaults to ADV20. ETF rows can leave equity-specific fields empty.
-* The comparison uses a common liquid universe and minute cadence. It applies Classic discovery and scoring with the same rolling RVOL, simulates a separate 15-minute display delay, ranks opening-volume leaders with direction from session change, and evaluates each built-in First Break profile separately for Watches and triggers. It cannot reproduce vendor-specific delays or partial feeds.
+* Range Break uses the supplied recent bars after 10:30 ET and needs no mean5 values then. Only the first watch and trigger per symbol per day are scored. Late signals without sufficient follow-up are marked incomplete. The morning comparison uses a common liquid universe and minute cadence. It applies Classic discovery and scoring with the same rolling RVOL, simulates a separate 15-minute display delay, ranks opening-volume leaders with direction from session change, and evaluates each built-in First Break profile separately for Watches and triggers. It cannot reproduce vendor-specific delays or partial feeds.
 * Count each symbol once per cohort per day. Enter on the next minute's executable-side quote. Sample the opposite quote for 30 minutes, applying the configured adverse slippage per side. A +0.30 ATR move before −0.15 ATR is a hit. Timeouts count as misses. Missing quote paths are reported separately and excluded from hit rate. Mean net ATR includes spread and slippage. Minute samples miss intraminute touches. Fees, impact, borrow and fill probability are unmodelled. This is a signal comparison, not portfolio P&L.
 
 ## Everyday use

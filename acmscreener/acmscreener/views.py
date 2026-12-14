@@ -82,6 +82,13 @@ class Filters(ModalScreen):
                 **self.fields,
                 "name": "Profile name · reuse to update or change to save a copy",
             }
+            if rules.get("engine") == "range":
+                self.fields.update(
+                    open_rvol="Watch volume pace × · minimum",
+                    gap_atr="Move from previous close · maximum ATR",
+                    width_atr="20m range · maximum ATR",
+                )
+                self.fields.pop("gap")
             self.initial = {**rules, **initial}
 
     def compose(self) -> ComposeResult:
@@ -206,8 +213,8 @@ def inspector(palette, q, report, note, old=False):
             ("RVOL", value(q["rvol"], "×")),
             ("vs SPY", value(q["rs"], " pp", True)),
             ("ADV20", money(q["adv"])),
-            ("Turnover", money(q["dollars"])),
-            ("VWAP", money(q["vwap"])),
+            ("20m turnover" if q.get("rolling") else "Turnover", money(q["dollars"])),
+            ("20m VWAP" if q.get("rolling") else "VWAP", money(q["vwap"])),
             ("ATR", money(q["atr"])),
             ("Range / ATR", value(q["expansion"], "×")),
         ]:
@@ -359,11 +366,14 @@ def setup_details(palette, t, q, old):
         ("Distance", money(abs(q["distance"])) + (" past" if q["distance"] < 0 else " away")),
         ("First seen", q["first_seen"][11:16] + " ET"),
         ("Expires", q["expires"][11:16] + " ET"),
-        ("Opening range", money(q["low5"]) + " – " + money(q["high5"])),
-        ("Opening RVOL", value(q["opening_rvol"], "×")),
+        (
+            "20m range" if q.get("rolling") else "Opening range",
+            money(q["low5"]) + " – " + money(q["high5"]),
+        ),
+        ("Watch pace" if q.get("rolling") else "Opening RVOL", value(q["opening_rvol"], "×")),
         ("Rolling 5m", value(q["rvol"], "×")),
         ("vs " + q["etf"], value(q["sector_rs"], " pp", True)),
-        ("VWAP", money(q["vwap"])),
+        ("20m VWAP" if q.get("rolling") else "VWAP", money(q["vwap"])),
         ("ATR14", money(q["atr"])),
         ("Bid / ask", money(q["bid"]) + " / " + money(q["ask"])),
         ("Quote", q["quote_time"][11:19] + " ET"),

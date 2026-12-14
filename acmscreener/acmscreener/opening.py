@@ -118,6 +118,42 @@ def observe(meta, bars, start, end):
     return base
 
 
+def range_observation(meta, bars, end):
+    """Freeze the preceding 20 minutes as the candidate range. Test the latest close separately."""
+    start = end - timedelta(minutes=21)
+    series = minute_map(bars, start, 21)
+    if len(series) != 21:
+        return None
+    ordered = [series[i] for i in range(21)]
+    box = ordered[:-1]
+    base = sum(b["v"] for b in ordered[1:16])
+    if base <= 0:
+        return None
+    q = observe(
+        {k: v for k, v in meta.items() if k != "normal"}, ordered[1:], start + timedelta(minutes=1), end
+    )
+    if not q:
+        return None
+    high = max(b["h"] for b in box)
+    low = min(b["l"] for b in box)
+    ratio = 3 * sum(b["v"] for b in ordered[-5:]) / base
+    q.update(
+        rolling=True,
+        gap=None,
+        high5=high,
+        low5=low,
+        prior_high=high,
+        prior_low=low,
+        last_high=ordered[-1]["h"],
+        last_low=ordered[-1]["l"],
+        opening_rvol=ratio,
+        rvol=ratio,
+        rv_kind="5m pace / preceding 15m",
+        expansion=(high - low) / meta["atr"] if meta.get("atr") else None,
+    )
+    return q
+
+
 class OpeningFeed:
     def __init__(self, market, clock=lambda: datetime.now(ET)):
         self.market = market
@@ -128,6 +164,7 @@ class OpeningFeed:
         self.baselines = {}
         self.pool = None
         self.day = None
+        self.has_opening = False
 
     async def get(self, path, **params):
         async with self.limit:
@@ -220,17 +257,18 @@ class OpeningFeed:
             raise ValueError("No common shares with mapped sectors · check universe.csv")
         return result
 
-    async def prepare(self, start, progress):
-        if self.day == start.date():
+    async def prepare(self, start, progress, rolling=False):
+        if self.day == start.date() and (rolling or self.has_opening):
             return
         path = self.cache / "baselines.json"
         if path.exists():
             saved = json.loads(path.read_text())
             if saved["day"] == str(start.date()):
+                self.has_opening = True
                 self.baselines = saved["symbols"]
                 self.day, self.pool = start.date(), None
                 return
-        progress("First Break · loading common shares and sector mappings…")
+        progress("Loading common shares and sector mappings…")
         meta = await self.universe()
         for s in INDICES:
             meta[s] = {"symbol": s, "name": s, "sector": "ETF", "cap": 0, "common": False}
@@ -241,7 +279,7 @@ class OpeningFeed:
                 :-1
             ]
         ][-20:]
-        progress(f"First Break · checking prior 20 sessions for {len(meta):,} symbols…")
+        progress(f"Checking prior 20 sessions for {len(meta):,} symbols…")
         previous = await self.bars(
             meta, hours(days[0])[0].replace(hour=0, minute=0), start.replace(hour=0, minute=0), "1Day"
         )
@@ -251,7 +289,10 @@ class OpeningFeed:
             if daily and (s in INDICES or (daily["adv"] >= 20e6 and daily["atr"] > 0)):
                 stats[s] = {**info, **daily}
         if "SPY" not in stats or not stats.keys() - set(INDICES):
-            raise ValueError("Insufficient Alpaca daily history for First Break")
+            raise ValueError("Insufficient Alpaca daily history for screening")
+        if rolling:
+            self.day, self.pool, self.baselines, self.has_opening = start.date(), None, stats, False
+            return
         samples = {s: [] for s in stats if s not in INDICES}
         for i, day in enumerate(days[-14:], 1):
             op = hours(day)[0]
@@ -263,21 +304,36 @@ class OpeningFeed:
                 windows.append(volume_windows(bars.get(s, []), op))
         for s, windows in samples.items():
             stats[s]["normal"] = [fmean(values) if all(values) else None for values in zip(*windows)]
+        self.has_opening = True
         atomic(path, json.dumps({"day": str(start.date()), "symbols": stats}))
         self.day, self.pool, self.baselines = start.date(), None, stats
 
     async def scan(self, previous, rules, filters, progress):
+        rolling = rules["engine"] == "range"
         if not self.market.keys:
-            raise ValueError("First Break needs Alpaca SIP keys · S profiles · try acmscreener --demo")
+            raise ValueError("Alpaca SIP keys required · S profiles · try acmscreener --demo")
         now = self.clock()
         session = hours(now.date())
-        if not session or now.hour < 4 or (now.hour, now.minute) >= (10, 30):
-            return closed(now, previous, "Window closed · 09:35–10:30 ET")
-        start = session[0]
-        await self.prepare(start, progress)
+        if not session:
+            return closed(now, previous, "US market closed")
+        start, close = session
+        handoff = start + timedelta(hours=1)
+        cutoff = close - timedelta(minutes=10) if rolling else handoff
+        if rolling and now < handoff:
+            return closed(now, previous, "Range Break starts 10:30 ET · S for First Break")
+        if now >= cutoff or now.hour < 4:
+            msg = (
+                "Window closed · 09:35–10:30 ET"
+                if not rolling
+                else f"Range Break closed · 10:30–{cutoff:%H:%M} ET"
+            )
+            if not rolling and handoff <= now < close - timedelta(minutes=10):
+                msg += " · S for Range Break"
+            return closed(now, previous, msg)
+        await self.prepare(start, progress, rolling)
         end = self.clock().replace(second=0, microsecond=0)
-        if end >= start + timedelta(hours=1):
-            return closed(end, previous, "Window closed · 09:35–10:30 ET")
+        if end >= cutoff:
+            return closed(end, previous, "Screening window closed")
         if end < start + timedelta(minutes=5):
             return closed(end, previous, "Baselines ready · first watch at 09:35 ET")
         if self.clock().second < 5:
@@ -285,12 +341,20 @@ class OpeningFeed:
         if self.clock().second > 35:
             raise ValueError("Waiting for next minute close · alerts paused")
         progress("Checking completed minutes and fresh SIP quotes…")
-        names = self.pool if self.pool is not None else self.baselines
-        bars = await self.bars(names, start, end)
+        names = self.baselines if rolling or self.pool is None else self.pool
+        bars = await self.bars(names, end - timedelta(minutes=21) if rolling else start, end)
+        tracked = {q["symbol"] for q in previous.get("rows", [])}
         indices, pool = {}, {}
         candidates = set()
         for s in names:
             meta = self.baselines[s]
+            if rolling:
+                q = range_observation(meta, bars.get(s, []), end)
+                if q and s in INDICES:
+                    indices[s] = q
+                elif q and (s in tracked or opening_ok(q, rules)):
+                    pool[s] = q
+                continue
             if s not in INDICES:
                 # A missing rolling baseline must not permanently remove an opening candidate.
                 first = observe(meta, bars.get(s, []), start, start + timedelta(minutes=5))
@@ -333,7 +397,7 @@ class OpeningFeed:
             )
             observations.append(q)
         # Recheck the whole universe at each new profile and while opening data settles.
-        if end >= start + timedelta(minutes=6):
+        if not rolling and end >= start + timedelta(minutes=6):
             self.pool = candidates | (self.baselines.keys() & set(INDICES))
         return snapshot(
             previous,
@@ -344,7 +408,7 @@ class OpeningFeed:
             observations,
             indices,
             len(self.baselines),
-            f"{len(pool)} opening setups · {len(observations)} with current quotes & sector",
+            f"{len(pool)} setups · {len(observations)} with current quotes & sector",
         )
 
 
@@ -366,7 +430,7 @@ def snapshot(previous, rules, filters, end, now, observations, indices, total, s
         "missing": 0,
         "feed": "SIMULATION" if demo else "Alpaca SIP · 1m",
         "status": status,
-        "engine": "break",
+        "engine": rules.get("engine", "break"),
     }
 
 
