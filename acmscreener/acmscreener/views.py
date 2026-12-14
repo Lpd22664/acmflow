@@ -377,3 +377,60 @@ def setup_details(palette, t, q, old):
         if q["state"] == "Triggered"
         else "Lost VWAP or sector alignment, failed break, or moved away",
     )
+
+
+class Finder(ModalScreen):
+    """Filter by label, keep the selection mapped to the original action."""
+
+    BINDINGS: ClassVar = [
+        ("escape", "cancel", "Back"),
+        ("up", "step(-1)", "Previous"),
+        ("down", "step(1)", "Next"),
+    ]
+
+    def __init__(self, title, items):
+        super().__init__()
+        self.heading = title
+        self.items = items
+        self.matches = list(range(len(items)))
+
+    def compose(self):
+        with Vertical(classes="dialog", id="finder"):
+            yield Label(self.heading, markup=False)
+            yield Input(placeholder="Type to filter…", compact=True)
+            yield OptionList(*(Text(label) for label in self.items))
+            yield Label("↑ ↓  Move    Enter  Choose    Esc  Cancel", classes="hint", id="guide")
+
+    def on_mount(self):
+        self.query_one(Input).focus()
+
+    def on_input_changed(self, event):
+        words = event.value.casefold().split()
+        self.matches = [
+            i for i, label in enumerate(self.items) if all(word in label.casefold() for word in words)
+        ]
+        options = self.query_one(OptionList)
+        options.clear_options()
+        options.add_options([Text(self.items[i]) for i in self.matches])
+        options.highlighted = 0 if self.matches else None
+        self.query_one("#guide", Label).update(
+            "↑ ↓  Move    Enter  Choose    Esc  Cancel"
+            if self.matches
+            else "No matches · change search or press Esc"
+        )
+
+    def action_step(self, delta):
+        options = self.query_one(OptionList)
+        if self.matches:
+            options.highlighted = ((options.highlighted or 0) + delta) % len(self.matches)
+
+    def action_cancel(self):
+        self.dismiss(None)
+
+    def on_input_submitted(self):
+        index = self.query_one(OptionList).highlighted
+        if index is not None and self.matches:
+            self.dismiss(self.matches[index])
+
+    def on_option_list_option_selected(self, event):
+        self.dismiss(self.matches[event.option_index])

@@ -24,6 +24,7 @@ from .research import SYMBOL, VAULT, Store, atomic
 from .views import (
     PAGES,
     Filters,
+    Finder,
     Menu,
     Prompt,
     block,
@@ -50,6 +51,7 @@ class Desk(App):
     #content {height:1fr;}
     #grid {width:61%;height:100%;padding:0 1 0 0;}
     #scroll {width:1fr;height:100%;border-left:solid $desk-border;padding:0 2;scrollbar-size:1 1;}
+    #scroll.focused {border-left:solid $primary;}
     #details {height:auto;}
     #status {color:$desk-muted;}
     ModalScreen {align:center middle;background:$background 65%;}
@@ -58,12 +60,15 @@ class Desk(App):
     .dialog Label {color:$accent;height:auto;}
     .dialog .hint {color:$desk-muted;}
     OptionList {max-height:16;height:auto;background:$background;}
+    #finder OptionList {max-height:50vh;}
+    #finder Input {margin:1 0;}
     #filters {height:90%;}
     #filters VerticalScroll {height:1fr;}
     Input,Select {background:$background;color:$foreground;}
     Input:focus {border:tall $primary;}
     #error {color:$error;}
     """
+    ENABLE_COMMAND_PALETTE = False
     BINDINGS = (("ctrl+c", "quit", "Quit"),)
 
     def __init__(self, home=None, vault=VAULT, public=False, offline=False, demo=False):
@@ -209,7 +214,7 @@ class Desk(App):
             for name in names
         ]
         self.push_screen(
-            Menu("SCREENING PROFILES     F edits the active profile", labels),
+            Finder("SCREENING PROFILES     ● Active", labels),
             lambda i: self.choose_profile(names[i]) if i is not None else None,
         )
 
@@ -620,17 +625,13 @@ class Desk(App):
             top.append(f"   Sol · {self.running['symbol']} +{len(self.jobs)}", palette.heading)
         line("brand", top)
         unread = sum(r["unread"] for r in self.reports.values())
-        nav = Text()
-        self.nav_map = []
-        for i, name in enumerate(PAGES):
-            self.nav_map.append(nav.cell_len)
-            nav.append(
-                f" {i + 1} {name}" + (f" ({unread})" if i == 2 and unread else "") + " ",
-                f"bold {palette.on_primary} on {palette.primary}" if i == self.page else palette.muted,
-            )
-        if width > 90:
-            nav.append("    ? Help    Q Quit", palette.muted)
-        line("tabs", nav)
+        self.targets = {}
+        pages = [
+            (str(i + 1), name + (f" ({unread})" if i == 2 and unread else ""))
+            for i, name in enumerate(PAGES)
+        ]
+        pages += [("ctrl+k", "Actions"), ("?", "Help"), ("q", "Quit")]
+        line("tabs", self.action_bar("tabs", pages, width))
         strip = Text()
         if self.marked:
             new, reuse, busy = self.split_selection()
@@ -640,7 +641,8 @@ class Desk(App):
                 f"{len(reuse)} saved · {len(busy)} active  " + ", ".join(self.marked), palette.muted
             )
         elif self.page == 0:
-            strip.append(f"{self.profile}  ", palette.heading)
+            strip.append(f"▾ {self.profile}  ", "bold " + palette.heading)
+            self.targets["strip"] = [(0, strip.cell_len, "s")]
             if self.break_mode and width >= 108:
                 strip.append(
                     f"{self.rules['open_rvol']:g}× open  ·  {self.rules['near_atr']:g} ATR to level  ·  ",
@@ -670,6 +672,7 @@ class Desk(App):
         grid = self.elements["grid"]
         grid.display = show_grid
         self.scroll.display = show_panel
+        self.scroll.set_class(self.panel or self.full, "focused")
         grid_width = int(width * 0.61) if show_panel else width
         if show_grid:
             grid.styles.width = grid_width
@@ -744,33 +747,105 @@ class Desk(App):
             "status",
             Text(status, palette.down if self.last_error or s in self.failed else palette.muted),
         )
+        line("keys", self.action_bar("keys", self.shortcuts(), width))
+
+    def action_bar(self, widget, actions, width):
+        p = self.palette
+        text = Text()
+        self.targets[widget] = []
+        for key, label in actions:
+            legend = {
+                "ctrl+k": "Ctrl+K",
+                "escape": "Esc",
+                "pagedown": "PgDn",
+                "pageup": "PgUp",
+                "left": "←",
+                "right": "→",
+                "home": "Home",
+                "end": "End",
+            }.get(key, key.capitalize())
+            active = widget == "tabs" and key == str(self.page + 1)
+            if width < 70 and widget == "tabs" and key == "ctrl+k":
+                legend = "^K"
+            if text.cell_len + len(legend) + len(label) + 3 > width - 2:
+                break
+            start = text.cell_len
+            if active:
+                text.append(f" {legend} {label} ", f"bold {p.on_primary} on {p.primary}")
+            else:
+                text.append(f" {legend} ", "bold " + p.primary)
+                text.append(label + " ", p.foreground if widget == "keys" else p.muted)
+            self.targets[widget].append((start, text.cell_len, key))
+        return text
+
+    def shortcuts(self):
         if self.marked:
-            hints = "Space Toggle   Enter Confirm   Tab Actions   Esc Clear"
-        elif self.page == 3:
-            hints = "Tab Brief   PgUp/PgDn Scroll   R Refresh   Esc Back"
-        elif self.page == 2 or self.full and report:
-            hints = (
-                "←→ Sections   ↑↓ Ticker   H History   / Discuss   Esc Back"
-                if self.full
-                else "Enter Read   / Find   F Filter   H History   ←→ Sections"
-            )
-        elif self.panel or self.full:
-            hints = "PgUp/PgDn Scroll   Space Select   Esc Back"
-        else:
-            hints = (
-                (
-                    (
-                        "S Profiles   F Edit   L History   "
-                        if self.break_mode
-                        else "S Profiles   P Presets   F Filters   "
-                    )
-                    if self.page == 0
-                    else "+ Add   N Note   "
+            return [("tab", "Action"), ("enter", "Confirm"), ("space", "Toggle"), ("escape", "Clear")]
+        back = [("escape", "Back")]
+        scroll = [("pageup", "Up"), ("pagedown", "Down")]
+        if self.full or self.panel:
+            if self.symbol in self.reports and (self.full or self.page == 2):
+                return (
+                    back
+                    + [
+                        ("left", "Prev"),
+                        ("right", "Next"),
+                        ("/", "Discuss" if self.full else "Find"),
+                        ("h", "History"),
+                    ]
+                    + scroll
                 )
-                + "Space Select   Enter Open   W Watch"
-                + "   / Find"
-            )
-        line("keys", Text(hints, palette.primary))
+            return back + scroll + ([("space", "Select")] if self.page < 2 else [])
+        if self.page == 3:
+            return [("tab", "Brief"), ("r", "Refresh")] + back
+        if self.page == 2:
+            return [
+                ("enter", "Read"),
+                ("/", "Find"),
+                ("f", "Filter"),
+                ("h", "History"),
+                ("left", "Prev"),
+                ("right", "Next"),
+            ] + back
+        actions = (
+            [("s", "Profiles"), ("f", "Edit"), ("l", "History") if self.break_mode else ("p", "Presets")]
+            if self.page == 0
+            else [("+", "Add"), ("n", "Note")]
+        )
+        actions += [
+            ("/", "Find"),
+            ("enter", "Open"),
+            ("space", "Select"),
+            ("w", "Unwatch" if self.symbol in self.watch else "Watch"),
+            ("tab", "Details"),
+        ]
+        if not self.offline or self.demo:
+            actions.append(("r", "Step" if self.demo else "Refresh"))
+        if not self.symbol:
+            actions = [(key, label) for key, label in actions if key not in ("enter", "space", "w", "n")]
+        if self.search[self.page] or self.page:
+            actions.insert(0, ("escape", "Clear" if self.search[self.page] else "Back"))
+        return actions
+
+    def action_menu(self):
+        actions = list(self.shortcuts())
+        if not self.marked:
+            actions.extend((str(i + 1), "Go to " + name) for i, name in enumerate(PAGES))
+            if self.page == 0 and self.profile not in PROFILES:
+                actions.append(("d", "Remove saved profile"))
+            if self.symbol and self.page < 3 and not self.offline:
+                actions.append(("u", "Request a fresh review…"))
+            if self.running or self.jobs:
+                actions.append(("x", "Manage research queue"))
+            actions.extend([("home", "First symbol"), ("end", "Last symbol")])
+        actions += [("?", "Keyboard guide"), ("q", "Quit")]
+        self.push_screen(
+            Finder(
+                "ACTIONS   /   " + PAGES[self.page],
+                [f"{key.upper():<10}{label}" for key, label in actions],
+            ),
+            lambda index: self.run_key(actions[index][0]) if index is not None else None,
+        )
 
     def open_report(self, r):
         self.full = True
@@ -1091,11 +1166,14 @@ class Desk(App):
         if self.screen is not self.screen_stack[0]:
             return
         x, y = event.screen_x, event.screen_y
-        if y == 1:
-            for i, start in reversed(list(enumerate(self.nav_map))):
-                if x - 1 >= start:
-                    self.set_page(i)
-                    break
+        for widget, targets in self.targets.items():
+            area = self.elements[widget].region
+            if area.contains(x, y):
+                for start, end, key in targets:
+                    if start <= x - area.x - 1 < end:
+                        self.run_key(key)
+                        break
+                return
         grid = self.elements["grid"]
         if grid.display and grid.region.contains(x, y):
             s = self.row_map.get(y - grid.region.y)
@@ -1110,24 +1188,35 @@ class Desk(App):
     def on_key(self, event: events.Key):
         if len(self.screen_stack) > 1:
             return
-        k = event.key
-        ch = event.character
+        self.run_key(event.character if event.character in ("?", "/", "+") else event.key)
+        event.stop()
+        event.prevent_default()
+
+    def run_key(self, k):
         s = self.symbol
-        if ch in ("1", "2", "3", "4"):
-            self.set_page(int(ch) - 1)
+        if k == "ctrl+k":
+            self.action_menu()
+        elif k in ("home", "end"):
+            self.move((-1 if k == "home" else 1) * len(self.symbols()))
+        elif k in ("1", "2", "3", "4"):
+            self.set_page(int(k) - 1)
         elif k in ("q", "ctrl+c"):
             self.action_quit()
         elif k == "escape":
             self.escape()
         elif k == "enter":
             self.enter()
-        elif ch == "?":
+        elif k == "?":
             self.push_screen(
                 Menu(
                     "ACMSCREENER · Keyboard guide",
                     [
+                        "Ctrl+K  Search actions · click tabs and shortcuts",
+                        "Home / End   First / last ticker",
+                        "← →     Switch pages · review sections when open",
                         "1–4     Screener / Watchlist / Reviews / Market",
-                        "↑ ↓     Move between symbols    J / K also work",
+                        "↑ ↓     Move in list or scroll open details",
+                        "J / K   Next / previous symbol",
                         "Space   Mark or unmark · Enter runs shown count",
                         "Tab     Cycle selection actions / show inspector",
                         "Enter   Open ticker or saved review",
@@ -1153,14 +1242,18 @@ class Desk(App):
                 self.panel = self.size.width < 104 and self.mark_index != 0
             elif not self.full:
                 self.panel = not self.panel
+        elif k in ("up", "down") and (self.full or self.panel) and not self.marked:
+            self.scroll.scroll_relative(y=2 if k == "down" else -2, animate=False)
         elif k in ("up", "k", "down", "j"):
             self.move(1 if k in ("down", "j") else -1)
         elif k in ("left", "right") and (self.full or self.page == 2) and s in self.reports:
             self.tab = (self.tab + (1 if k == "right" else -1)) % 5
             if self.size.width < 104:
                 self.full = True
+        elif k in ("left", "right") and not (self.full or self.panel or self.marked):
+            self.set_page((self.page + (1 if k == "right" else -1)) % len(PAGES))
         elif k in ("pagedown", "pageup"):
-            if self.scroll.display:
+            if self.scroll.display and (self.panel or self.full or self.page >= 2):
                 self.scroll.scroll_relative(
                     y=(self.scroll.size.height - 2) * (1 if k == "pagedown" else -1), animate=False
                 )
@@ -1179,7 +1272,7 @@ class Desk(App):
             )
         elif k == "h" and s:
             self.history_menu()
-        elif ch == "/":
+        elif k == "/":
             if self.full and s in self.reports:
                 self.ask()
             else:
@@ -1187,7 +1280,7 @@ class Desk(App):
                     Prompt("Filter by ticker", self.search[self.page], "Type part of a symbol"),
                     self.search_changed,
                 )
-        elif ch == "+" or k == "insert":
+        elif k == "+" or k == "insert":
             self.push_screen(Prompt("Add to watchlist", hint="Ticker"), self.add_symbol)
         elif k == "w" and s:
             if s in self.watch:
@@ -1212,7 +1305,7 @@ class Desk(App):
         elif k == "p" and self.page == 0:
             names = list(self.presets)
             self.push_screen(
-                Menu("SCREEN PRESETS", names),
+                Finder("SCREEN PRESETS", names),
                 lambda i: (
                     self.filter_changed(dict(self.presets[names[i]], name=names[i]))
                     if i is not None
@@ -1233,8 +1326,6 @@ class Desk(App):
             )
         else:
             return
-        event.stop()
-        event.prevent_default()
         self.draw()
 
     def action_quit(self):

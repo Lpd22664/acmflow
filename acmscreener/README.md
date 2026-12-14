@@ -4,6 +4,12 @@ Install from this directory in a Python 3.11+ virtual environment with `python -
 
 Run `acmscreener` or `acmscreen` in a terminal. The inspector sits beside the table at 104 columns and above. In a smaller terminal, use Tab for the inspector or Enter for a full-page view. Press ? for the keyboard guide.
 
+## Navigation
+
+Press **Ctrl+K** or click **Actions** to search commands available in the current view. Type part of a label, use ↑/↓ and press Enter. Esc cancels. The profile name, numbered tabs and bottom shortcuts are clickable. Press **S** to search profiles or **P** for Classic presets.
+
+Use **1–4** to jump directly to a page. Left and right switch pages from a list and move between sections when reading a review. **Home** and **End** jump to the first and last symbol. **Tab** switches to details, where ↑/↓ scroll and **J/K** still change symbols. With symbols marked, Tab cycles batch actions instead. **Esc** clears a selection, closes details, clears search or returns to Screener, one step at a time.
+
 ## Screening profiles
 
 Run `acmscreener --demo` to walk through a synthetic session. Press **R** for the next minute. The demo loops, uses temporary storage and never reads trading credentials, requests reviews or contacts data providers.
