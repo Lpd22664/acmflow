@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import sqlite3
 from collections import deque
@@ -13,9 +14,12 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Static
 
 from . import research
-from .core import ET, PRESETS, rank
+from .core import ET, PRESETS
+from .demo import demo_scan
 from .market import Market
+from .opening import OpeningFeed
 from .palette import Palette, noctalia_path, read_noctalia
+from .profiles import CLASSIC, DEFAULTS, FIRST, PROFILES, shortlist
 from .research import SYMBOL, VAULT, Store, atomic
 from .views import (
     PAGES,
@@ -26,6 +30,7 @@ from .views import (
     inspector,
     money,
     reader,
+    setup_line,
     table_line,
     trend,
     value,
@@ -61,7 +66,7 @@ class Desk(App):
     """
     BINDINGS = (("ctrl+c", "quit", "Quit"),)
 
-    def __init__(self, home=None, vault=VAULT, public=False, offline=False):
+    def __init__(self, home=None, vault=VAULT, public=False, offline=False, demo=False):
         super().__init__()
         self.palette_path = noctalia_path()
         self.palette = Palette()
@@ -71,12 +76,25 @@ class Desk(App):
         self.home = home or Path.home() / ".local/share/acmscreener"
         self.cache = (home / "cache") if home else Path.home() / ".cache/acmscreener"
         self.store = Store(self.home, vault)
-        self.market = Market(self.cache / "daily", public)
-        self.offline = offline
+        self.market = Market(self.cache / "daily", public or offline or demo)
+        self.opening = OpeningFeed(self.market)
+        self.demo = demo
+        self.step = 0
+        self.offline = offline or demo
+        self.profiles = PROFILES.copy()
+        for name, rules in self.store.get("profiles", {}).items():
+            self.profiles.setdefault(name, rules)
+        self.profile = FIRST if demo else self.store.get("profile", CLASSIC)
+        if self.profile not in self.profiles:
+            self.profile = CLASSIC
         self.watch = self.store.get("watch", {})
         self.presets = {**PRESETS, **self.store.get("presets", {})}
         self.preset = self.store.get("preset", "All liquid")
         self.filters = self.store.get("filters", {})
+        if self.break_mode:
+            self.filters = self.rules.get("filters", {})
+            self.preset = ""
+        self.last_attempt = None
         self.reports = self.store.latest()
         self.data = {}
         self.quotes = {}
@@ -120,19 +138,99 @@ class Desk(App):
     def on_mount(self):
         self.elements = {w.id: w for w in self.query(Static)}
         self.scroll = self.query_one("#scroll", VerticalScroll)
-        try:
-            self.load_data(json.loads((self.cache / "screen.json").read_text()))
-        except (OSError, KeyError, TypeError, ValueError):
-            self.data = {}
-            self.quotes = {}
+        self.read_cache()
         self.draw()
         self.call_after_refresh(self.draw)
         if not self.offline:
             self.refresh_scan()
             self.set_interval(90, self.poll)
+            self.set_interval(2, self.minute_poll)
             self.set_interval(30, self.watch_poll)
         self.set_interval(5, self.tick)
         self.set_interval(2, self.refresh_palette)
+
+    @property
+    def rules(self):
+        return self.profiles[self.profile]
+
+    @property
+    def break_mode(self):
+        return self.rules["engine"] == "break"
+
+    @property
+    def screen_file(self):
+        if not self.break_mode:
+            return self.cache / "screen.json"
+        identity = json.dumps([self.profile, self.rules, self.filters], sort_keys=True)
+        key = hashlib.sha256(identity.encode()).hexdigest()[:16]
+        return self.cache / "opening" / (key + ".json")
+
+    def read_cache(self):
+        self.data, self.quotes = {}, {}
+        self.stale = True
+        if self.demo:
+            self.step = 0
+            self.demo_refresh()
+            return
+        try:
+            saved = json.loads(self.screen_file.read_text())
+            self.load_data(saved)
+        except (OSError, KeyError, TypeError, ValueError):
+            self.data, self.quotes = {}, {}
+
+    def demo_refresh(self):
+        prev = self.data if self.step else {}
+        self.load_data(demo_scan(prev, self.rules, self.filters, self.step))
+        self.stale = False
+        self.step = (self.step + 1) % 13
+
+    def choose_profile(self, name):
+        if name is None:
+            return
+        if self.refresh_task and not self.refresh_task.done():
+            self.refresh_task.cancel()
+        self.profile = name
+        self.store.put("profile", name)
+        self.filters = (
+            self.rules.get("filters", {}) if self.break_mode else self.store.get("filters", {})
+        )
+        self.preset = "" if self.break_mode else self.store.get("preset", "All liquid")
+        self.last_error = self.activity = self.search[0] = self.cursor[0] = ""
+        self.last_attempt = self.opening.pool = None
+        self.read_cache()
+        self.set_page(0)
+        if not self.demo:
+            self.refresh_scan()
+
+    def profile_menu(self):
+        names = list(self.profiles)
+        labels = [
+            ("● " if name == self.profile else "  ") + name + " · " + self.profiles[name]["description"]
+            for name in names
+        ]
+        self.push_screen(
+            Menu("SCREENING PROFILES     F edits the active profile", labels),
+            lambda i: self.choose_profile(names[i]) if i is not None else None,
+        )
+
+    def remove_profile(self, choice):
+        if choice == 1 and self.profile not in PROFILES:
+            del self.profiles[self.profile]
+            self.store.put("profiles", {n: r for n, r in self.profiles.items() if n not in PROFILES})
+            self.choose_profile(FIRST)
+
+    def signal_history(self):
+        entries = self.data.get("history", [])
+        items = [
+            f"{e['stamp'][11:16]} {e['symbol']:<7} {e['state']:<12} {e['reason']}"
+            for e in reversed(entries)
+        ]
+        self.push_screen(
+            Menu(
+                "FIRST BREAK   /   " + self.data.get("day", "") + "  ET",
+                items or ["No transitions recorded"],
+            )
+        )
 
     def refresh_palette(self):
         try:
@@ -159,7 +257,9 @@ class Desk(App):
     def tick(self):
         if (
             self.data
-            and (datetime.now(ET) - datetime.fromisoformat(self.data["time"])).total_seconds() > 240
+            and not self.demo
+            and (datetime.now(ET) - datetime.fromisoformat(self.data["time"])).total_seconds()
+            > (75 if self.break_mode else 240)
         ):
             self.stale = True
         self.draw()
@@ -168,7 +268,17 @@ class Desk(App):
         if hasattr(self, "elements"):
             self.call_after_refresh(self.draw)
 
+    def minute_poll(self):
+        if not self.break_mode or self.offline or (self.refresh_task and not self.refresh_task.done()):
+            return
+        now = datetime.now(ET)
+        if now.second < 5 or self.last_attempt == now.isoformat()[:16]:
+            return
+        self.refresh_scan()
+
     def poll(self):
+        if self.break_mode:
+            return
         if not self.refresh_task or self.refresh_task.done():
             self.refresh_scan()
 
@@ -193,10 +303,16 @@ class Desk(App):
         return money(live["price"]), value(live["change"], "%", True), state + " " + dt.strftime("%H:%M")
 
     def refresh_scan(self):
+        if self.demo:
+            self.demo_refresh()
+            self.draw()
+            return
         if self.offline:
             return
         if self.refresh_task and not self.refresh_task.done():
             self.refresh_task.cancel()
+        now = datetime.now(ET)
+        self.last_attempt = now.isoformat()[:16] if now.second >= 5 else None
         self.refresh_task = asyncio.create_task(self.fetch())
 
     def progress(self, msg):
@@ -205,11 +321,30 @@ class Desk(App):
 
     async def fetch(self):
         try:
-            data = await self.market.scan(
-                list(self.watch), dict(self.filters), self.progress, list(self.marked)
-            )
-            atomic(self.cache / "screen.json", json.dumps(data))
+            path = self.screen_file
+            if self.break_mode:
+                data = await self.opening.scan(self.data, self.rules, self.filters, self.progress)
+            else:
+                data = await self.market.scan(
+                    list(self.watch), dict(self.filters), self.progress, list(self.marked)
+                )
+            if path != self.screen_file:
+                return
+            old_count = len(self.data.get("history", [])) if data["day"] == self.data.get("day") else 0
+            if self.break_mode and data["history"]:
+                journal = self.home / "signals" / data["day"] / path.name
+                atomic(
+                    journal,
+                    json.dumps(
+                        {"profile": self.profile, "rules": self.rules, "events": data["history"]}
+                    ),
+                )
+            atomic(path, json.dumps(data))
             self.load_data(data)
+            if self.break_mode:
+                new = [e["symbol"] for e in data["history"][old_count:] if e["state"] == "Triggered"]
+                if new:
+                    self.notify("First Break · " + ", ".join(new), timeout=8)
             self.stale = False
             self.last_error = ""
         except asyncio.CancelledError:
@@ -224,7 +359,9 @@ class Desk(App):
             ArithmeticError,
         ) as e:
             self.stale = True
-            self.last_error = f"{type(e).__name__} · {str(e)[:110]}"
+            self.last_error = (
+                str(e) if isinstance(e, ValueError) else f"{type(e).__name__} · {str(e)[:110]}"
+            )
         self.progress("")
 
     def load_data(self, data):
@@ -254,7 +391,10 @@ class Desk(App):
             symbols = (
                 self.frozen
                 if self.frozen is not None
-                else [q["symbol"] for q in rank(self.data.get("rows", []), self.filters)]
+                else [
+                    q["symbol"]
+                    for q in shortlist(self.data.get("rows", []), self.filters, self.rules["engine"])
+                ]
             )
         elif self.page == 1:
             symbols = list(self.watch)
@@ -325,9 +465,16 @@ class Desk(App):
                 t,
                 "Coverage",
                 f"{d['universe']:,} instruments · {d['matched']:,} matched\n"
-                f"{len(d['rows'])} shortlisted incl. watchlist\n{d['missing']} missing ADV20",
+                + (
+                    d["status"]
+                    if d.get("status")
+                    else f"{len(d['rows'])} shortlisted incl. watchlist\n{d['missing']} missing ADV20"
+                ),
             )
-            block(palette, t, "Feed", d["feed"] + "\n" + (d.get("alpaca") or "Public data only"))
+            extra = (
+                "" if self.break_mode or self.demo else "\n" + (d.get("alpaca") or "Public data only")
+            )
+            block(palette, t, "Feed", d["feed"] + extra)
             block(
                 palette,
                 t,
@@ -335,6 +482,27 @@ class Desk(App):
                 "\n".join(f"{s:<7} {timing}  {eps}" for s, timing, eps in d["events"][:35])
                 or "No calendar data",
             )
+        return t
+
+    def signal_log(self, t, width, remaining):
+        history = self.data.get("history", [])
+        if not history or remaining < 4 or self.page != 0 or not self.break_mode:
+            return t
+        p = self.palette
+        t.append("\n\n  RECENT ACTIVITY   ", "bold " + p.heading)
+        t.append("ET  ·  L full history", p.muted)
+        for event in reversed(history[-min(5, remaining - 3) :]):
+            line = Text(f"  {event['stamp'][11:16]}  ", p.muted)
+            line.append(f"{event['symbol']:<8}", p.bold)
+            state = event["state"]
+            color = {"Watch": p.heading, "Triggered": p.primary, "Invalidated": p.down}.get(
+                state, p.muted
+            )
+            line.append(f"{state:<13}", color)
+            line.append(f"{event['side']}  {money(event['level'])}  ·  {event['reason']}", p.muted)
+            line.truncate(width, overflow="ellipsis")
+            t.append("\n")
+            t.append_text(line)
         return t
 
     def grid_text(self, symbols, width, height):
@@ -347,11 +515,17 @@ class Desk(App):
                 if self.activity and not self.data
                 else "No matches · F filters / Esc clears search"
             )
+            if self.page == 0 and self.break_mode and not self.search[0]:
+                msg = self.last_error or self.activity or self.data.get("status") or "No cached setups"
+                if not self.last_error and (self.demo or self.data.get("matched")):
+                    msg = "No fresh setups · L history · S profiles"
             if self.page == 1:
                 msg = "Empty watchlist · + adds a ticker"
             elif self.page == 2:
                 msg = "No reports · / search · F filter"
-            return Text("\n  " + msg, palette.muted)
+            return self.signal_log(
+                Text("\n  " + msg, palette.muted, no_wrap=True, overflow="ellipsis"), width, height - 2
+            )
         cursor = symbols.index(self.symbol)
         shown = max(1, height - 1)
         self.offset = min(
@@ -362,6 +536,8 @@ class Desk(App):
             t.append(heading + ("     NOTE" if width >= 64 else ""), palette.muted)
         elif self.page == 2:
             t.append("  TICKER    PRIORITY   REVIEWED   SUMMARY", palette.muted)
+        elif self.page == 0 and self.break_mode:
+            t.append_text(setup_line(palette, width))
         else:
             t.append_text(table_line(palette, width))
         for pos, s in enumerate(symbols[self.offset : self.offset + shown], 1):
@@ -391,6 +567,10 @@ class Desk(App):
                 line.truncate(width, overflow="ellipsis")
                 if active:
                     line.stylize("on " + palette.active)
+            elif self.page == 0 and self.break_mode:
+                line = setup_line(
+                    palette, width, s, self.quotes.get(s), s in self.marked, active, self.stale
+                )
             else:
                 line = table_line(
                     palette,
@@ -403,7 +583,7 @@ class Desk(App):
                     active,
                 )
             t.append_text(line)
-        return t
+        return self.signal_log(t, width, height - len(self.row_map) - 1)
 
     def draw(self):
         if not hasattr(self, "elements") or not self.is_running:
@@ -460,7 +640,14 @@ class Desk(App):
                 f"{len(reuse)} saved · {len(busy)} active  " + ", ".join(self.marked), palette.muted
             )
         elif self.page == 0:
-            strip.append(f"{self.preset}  ", palette.heading)
+            strip.append(f"{self.profile}  ", palette.heading)
+            if self.break_mode and width >= 108:
+                strip.append(
+                    f"{self.rules['open_rvol']:g}× open  ·  {self.rules['near_atr']:g} ATR to level  ·  ",
+                    palette.primary,
+                )
+            if self.preset:
+                strip.append(f"{self.preset}  ", palette.primary)
             strip.append(
                 f"{len(symbols)} results  ·  ≥ ${max(5, self.filters.get('price', 5)):g}  ·  ADV20 ≥ ${max(20, self.filters.get('adv', 20)):g}M",
                 palette.muted,
@@ -498,6 +685,20 @@ class Desk(App):
                 )
             elif q or report:
                 content = inspector(palette, q, report, self.watch.get(s), self.stale)
+            elif self.page == 0 and self.break_mode:
+                content = Text("FIRST BREAK\n", "bold " + palette.heading)
+                block(palette, content, "Watch window", "09:35–10:30 ET · first five-minute range")
+                block(
+                    palette,
+                    content,
+                    "Rules",
+                    f"Opening ≥ {self.rules['open_rvol']:g}× volume\n"
+                    f"Range ≤ {self.rules['width_atr']:g} ATR · gap ≤ {self.rules['gap_atr']:g} ATR\n"
+                    f"Within {self.rules['near_atr']:g} ATR · break ≥ {self.rules['break_rvol']:g}×",
+                )
+                block(palette, content, "Controls", "S  Profiles    F  Edit and save\nL  Signal history")
+                if not self.demo:
+                    block(palette, content, "Data", "Alpaca SIP · fresh minute bars and quotes required")
             else:
                 content = Text(
                     s + "\nWaiting for data" if s else "Select a ticker to inspect it.", palette.muted
@@ -507,7 +708,7 @@ class Desk(App):
                 w = self.live[s]
                 lead = Text(f"NASDAQ   {price}  {change}   {stamp} ET\n", palette.primary)
                 lead.append(
-                    f"Bid {w['bid'] or '—'}   Ask {w['ask'] or '—'}\n\nDELAYED SCAN\n", palette.muted
+                    f"Bid {w['bid'] or '—'}   Ask {w['ask'] or '—'}\n\nSCAN SNAPSHOT\n", palette.muted
                 )
                 content = lead + content
             self.elements["details"].update(content)
@@ -524,6 +725,8 @@ class Desk(App):
                 self.scroll.scroll_home(animate=False)
                 self.anchor = anchor
         status = self.activity or self.last_error or self.failed.get(s) or ""
+        if not status and d.get("status"):
+            status = d["status"]
         if not status and d:
             status = (
                 f"{d['matched']:,} matched · {len(d['rows'])} checked · {d['missing']} missing ADV20"
@@ -555,8 +758,16 @@ class Desk(App):
             hints = "PgUp/PgDn Scroll   Space Select   Esc Back"
         else:
             hints = (
-                "Space Select   Enter Open   W Watch   "
-                + ("P Presets   F Filters" if self.page == 0 else "+ Add   N Note")
+                (
+                    (
+                        "S Profiles   F Edit   L History   "
+                        if self.break_mode
+                        else "S Profiles   P Presets   F Filters   "
+                    )
+                    if self.page == 0
+                    else "+ Add   N Note   "
+                )
+                + "Space Select   Enter Open   W Watch"
                 + "   / Find"
             )
         line("keys", Text(hints, palette.primary))
@@ -783,6 +994,21 @@ class Desk(App):
         if filters is None:
             return
         name = filters.pop("name", "")
+        if self.break_mode:
+            if name in PROFILES:
+                self.notify("Choose a new profile name", severity="warning")
+                return
+            rules = {k: filters.pop(k) for k in DEFAULTS}
+            name = name or (self.profile if self.profile not in PROFILES else "Custom First Break")
+            self.profiles[name] = dict(
+                rules,
+                engine="break",
+                description="Saved · " + filters.get("side", "both sides"),
+                filters=filters,
+            )
+            self.store.put("profiles", {n: r for n, r in self.profiles.items() if n not in PROFILES})
+            self.choose_profile(name)
+            return
         if name in PRESETS and filters != PRESETS[name]:
             self.notify("Choose a different name for a custom preset")
             return
@@ -798,6 +1024,7 @@ class Desk(App):
         self.search[0] = ""
         self.marked.clear()
         self.mark_index = 0
+        self.frozen = None
         self.draw()
         self.refresh_scan()
 
@@ -909,7 +1136,9 @@ class Desk(App):
                         "H       Report history    X   Cancel a queued job",
                         "U       Request fresh review, even if cached",
                         "W       Toggle watch    + Add ticker    N Note",
-                        "P       Presets    F Filters    R Refresh",
+                        "S       Screening profiles    L Signal history",
+                        "D       Remove active custom profile",
+                        "P       Classic presets    F Edit    R Refresh",
                         "Esc     Back or clear    Q Quit",
                         "Scores use reconstructed scales · see README",
                         "Shorts are research only · borrow unverified",
@@ -970,6 +1199,16 @@ class Desk(App):
             self.push_screen(
                 Prompt("Watchlist note · " + s, self.watch.get(s, "")), lambda v: self.note(s, v)
             )
+        elif k == "d" and self.page == 0 and self.profile not in PROFILES:
+            self.push_screen(
+                Menu("REMOVE SAVED PROFILE", ["Cancel", "Remove " + self.profile]), self.remove_profile
+            )
+        elif k == "s" and self.page == 0:
+            self.profile_menu()
+        elif k == "l" and self.page == 0 and self.break_mode:
+            self.signal_history()
+        elif k == "p" and self.page == 0 and self.break_mode:
+            self.profile_menu()
         elif k == "p" and self.page == 0:
             names = list(self.presets)
             self.push_screen(
@@ -981,7 +1220,12 @@ class Desk(App):
                 ),
             )
         elif k == "f" and self.page == 0:
-            self.push_screen(Filters(self.filters), self.filter_changed)
+            initial = dict(self.filters)
+            if self.profile not in PROFILES:
+                initial["name"] = self.profile
+            self.push_screen(
+                Filters(initial, self.rules if self.break_mode else None), self.filter_changed
+            )
         elif k == "f" and self.page == 2:
             self.push_screen(
                 Menu("REVIEW FILTER", ["All", "Unread", "Advance", "Watch", "Reject"]),

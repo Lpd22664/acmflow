@@ -12,6 +12,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, OptionList, Select
 
 from .core import ET, WEIGHTS
+from .profiles import DEFAULTS
 from .research import parse
 
 PAGES = ("Screener", "Watchlist", "Reviews", "Market")
@@ -66,9 +67,22 @@ class Filters(ModalScreen):
         "name": "Save as preset · optional",
     }
 
-    def __init__(self, initial):
+    def __init__(self, initial, rules=None):
         super().__init__()
         self.initial = initial
+        self.rules = rules
+        if rules:
+            self.fields = {
+                "open_rvol": "Opening relative volume × · minimum",
+                "break_rvol": "Break relative volume × · minimum",
+                "gap_atr": "Absolute gap · maximum ATR",
+                "width_atr": "Opening range · maximum ATR",
+                "near_atr": "Distance and extension · maximum ATR",
+                "spread_pct": "Spread · maximum %",
+                **self.fields,
+                "name": "Profile name · reuse to update or change to save a copy",
+            }
+            self.initial = {**rules, **initial}
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog", id="filters"):
@@ -78,6 +92,8 @@ class Filters(ModalScreen):
                     ("side", ["Long", "Short"]),
                     ("session", ["Pre", "Opening", "Intraday", "Post", "Closed"]),
                 ]:
+                    if self.rules and field == "session":
+                        continue
                     yield Select(
                         [(f"{field.title()} · {value or 'Any'}", value) for value in [""] + options],
                         id=field,
@@ -101,7 +117,7 @@ class Filters(ModalScreen):
     def apply_changes(self):
         filters = {}
         try:
-            for key in ("side", "session"):
+            for key in ("side",) if self.rules else ("side", "session"):
                 v = self.query_one("#" + key, Select).value
                 if v:
                     filters[key] = v
@@ -115,6 +131,8 @@ class Filters(ModalScreen):
                         if not isfinite(n) or n < 0:
                             raise ValueError()
                         filters[k] = n
+            if self.rules and any(filters.get(k, 0) <= 0 for k in DEFAULTS):
+                raise ValueError()
             if filters.get("price", 5) > filters.get("max_price", float("inf")) or filters.get(
                 "cap_min", 0
             ) >= filters.get("cap_max", float("inf")):
@@ -170,6 +188,8 @@ def inspector(palette, q, report, note, old=False):
             t.append(f"IEX last  {money(q['iex'][0])} · {q['iex'][1][11:19]} ET\n", palette.primary)
         if q["side"] == "Short":
             t.append("Borrow unverified · research only\n", palette.heading)
+    if q and q.get("state"):
+        setup_details(palette, t, q, old)
     if note:
         block(palette, t, "Watch note", note)
     if report:
@@ -295,3 +315,65 @@ def table_line(palette, width, symbol="", q=None, review="", checked=False, inde
     if active:
         text.stylize("on " + palette.active)
     return text
+
+
+def setup_line(palette, width, symbol="", q=None, checked=False, active=False, cached=False):
+    header = not symbol
+    q = q or {}
+    t = Text(no_wrap=True, overflow="crop")
+    t.append("  " if header else "› " if active else "  ", palette.primary)
+    t.append("    " if header else "[×] " if checked else "[ ] ", palette.muted)
+    t.append(f"{symbol or 'Ticker':<8}", palette.muted if header else palette.bold)
+    state = "Cached" if cached else q.get("state", "Ended")
+    color = (
+        palette.heading
+        if state == "Watch"
+        else palette.primary
+        if state == "Triggered"
+        else palette.muted
+    )
+    fields = [
+        ("State", state, 10, 0, color),
+        ("Side", q.get("side", "—"), 6, 40, palette.up if q.get("side") == "Long" else palette.down),
+        ("Last", money(q.get("price")), 10, 58, palette.foreground),
+        ("Level", money(q.get("level")), 10, 34, palette.bold),
+        ("Dist", money(abs(q["distance"])) if "distance" in q else "—", 9, 67, palette.foreground),
+        ("RVOL", value(q.get("rvol"), "×"), 8, 48, palette.foreground),
+        ("Age", f"{q['age']}m" if "age" in q else "—", 5, 72, palette.muted),
+    ]
+    for label, v, n, minimum, style in fields:
+        if width >= minimum:
+            t.append((label if header else v).rjust(n), palette.muted if header else style)
+    t.pad_right(max(0, width - t.cell_len))
+    t.truncate(width)
+    if active:
+        t.stylize("on " + palette.active)
+    return t
+
+
+def setup_details(palette, t, q, old):
+    title = "LAST OBSERVATION" if old else q["state"].upper()
+    block(palette, t, title, f"{q['reason']} · {q['age']}m since watch")
+    for label, v in [
+        ("Level", money(q["level"])),
+        ("Distance", money(abs(q["distance"])) + (" past" if q["distance"] < 0 else " away")),
+        ("First seen", q["first_seen"][11:16] + " ET"),
+        ("Expires", q["expires"][11:16] + " ET"),
+        ("Opening range", money(q["low5"]) + " – " + money(q["high5"])),
+        ("Opening RVOL", value(q["opening_rvol"], "×")),
+        ("Rolling 5m", value(q["rvol"], "×")),
+        ("vs " + q["etf"], value(q["sector_rs"], " pp", True)),
+        ("VWAP", money(q["vwap"])),
+        ("ATR14", money(q["atr"])),
+        ("Bid / ask", money(q["bid"]) + " / " + money(q["ask"])),
+        ("Quote", q["quote_time"][11:19] + " ET"),
+    ]:
+        t.append(f"{label:<15}", palette.muted).append(v + "\n", palette.foreground)
+    block(
+        palette,
+        t,
+        "Invalidation",
+        "Close back inside the range"
+        if q["state"] == "Triggered"
+        else "Lost VWAP or sector alignment, failed break, or moved away",
+    )

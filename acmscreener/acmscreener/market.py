@@ -138,6 +138,31 @@ def from_feed(row, session, day, now):
     }
 
 
+def discover(quotes, pool):
+    for q in pool:
+        q["mover"] = False
+    for metric in ("change", "dollars"):
+        for q in sorted(
+            (x for x in quotes.values() if x["common"]), key=lambda q: abs(q[metric]), reverse=True
+        )[:20]:
+            q["mover"] = True
+
+    def priority(q):
+        return (
+            min(abs(q["change"]), 12)
+            + min(q["rvol"] or 0, 8)
+            + min(q["dollars"] / 1e7, 5)
+            + min(q["typical"] / 1e8, 3)
+        )
+
+    liquid = [q for q in pool if q["typical"] >= 10e6 or q["dollars"] >= 20e6 or not q["typical"]]
+    selected = {}
+    for side in ("Long", "Short"):
+        group = sorted((q for q in liquid if q["side"] == side), key=priority, reverse=True)
+        selected.update({q["symbol"]: q for q in group[:32]})
+    return selected
+
+
 class Market:
     def __init__(self, folder, public=False):
         self.folder = folder
@@ -354,27 +379,7 @@ class Market:
         if not pool and not filters and len(quotes) < 20:
             raise ValueError("Insufficient market coverage")
         # Discovery is cheap. Verify the hard 20-day gate only on shortlisted names.
-        for q in pool:
-            q["mover"] = False
-        for metric in ("change", "dollars"):
-            for q in sorted(
-                (x for x in quotes.values() if x["common"]), key=lambda q: abs(q[metric]), reverse=True
-            )[:20]:
-                q["mover"] = True
-
-        def priority(q):
-            return (
-                min(abs(q["change"]), 12)
-                + min(q["rvol"] or 0, 8)
-                + min(q["dollars"] / 1e7, 5)
-                + min(q["typical"] / 1e8, 3)
-            )
-
-        liquid = [q for q in pool if q["typical"] >= 10e6 or q["dollars"] >= 20e6 or not q["typical"]]
-        selected = {}
-        for side in ("Long", "Short"):
-            group = sorted((q for q in liquid if q["side"] == side), key=priority, reverse=True)
-            selected.update({q["symbol"]: q for q in group[:32]})
+        selected = discover(quotes, pool)
         selected.update({s: quotes[s] for s in [*watch, *retain] if s in quotes})
         progress(f"{len(pool):,} matched · checking 20-day turnover on {len(selected)} symbols…")
         prev = calendar().previous_session(str(day)).date()
