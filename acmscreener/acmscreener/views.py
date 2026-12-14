@@ -1,0 +1,297 @@
+"""Keyboard forms and responsive terminal rendering."""
+
+from datetime import datetime
+from math import isfinite
+from typing import ClassVar
+
+from rich.text import Text
+from textual import on
+from textual.app import ComposeResult
+from textual.containers import Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import Button, Input, Label, OptionList, Select
+
+from .core import ET, WEIGHTS
+from .research import parse
+
+PAGES = ("Screener", "Watchlist", "Reviews", "Market")
+
+
+class Prompt(ModalScreen):
+    def __init__(self, title, initial="", hint=""):
+        super().__init__()
+        self.label, self.initial, self.hint = title, initial, hint
+
+    def compose(self):
+        with Vertical(classes="dialog"):
+            yield Label(self.label, markup=False)
+            yield Input(value=self.initial, placeholder=self.hint, max_length=600)
+            yield Label("Enter  Accept     Esc  Cancel", classes="hint")
+
+    def on_input_submitted(self, event):
+        self.dismiss(event.value.strip())
+
+    def key_escape(self):
+        self.dismiss(None)
+
+
+class Menu(ModalScreen):
+    def __init__(self, title, items):
+        super().__init__()
+        self.title_text, self.items = title, items
+
+    def compose(self):
+        with Vertical(classes="dialog"):
+            yield Label(self.title_text, markup=False)
+            yield OptionList(*(Text(s) for s in self.items))
+            yield Label("↑ ↓  Move     Enter  Choose     Esc  Back", classes="hint")
+
+    def on_option_list_option_selected(self, event):
+        self.dismiss(event.option_index)
+
+    def key_escape(self):
+        self.dismiss(None)
+
+
+class Filters(ModalScreen):
+    fields: ClassVar[dict[str, str]] = {
+        "price": "Min price $ · floor 5",
+        "max_price": "Max price $",
+        "adv": "Min ADV20 $m · floor 20",
+        "gap": "Min absolute gap %",
+        "rvol": "Min relative volume ×",
+        "cap_min": "Min cap $m",
+        "cap_max": "Max cap $m · exclusive",
+        "sector": "Sector contains",
+        "name": "Save as preset · optional",
+    }
+
+    def __init__(self, initial):
+        super().__init__()
+        self.initial = initial
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog", id="filters"):
+            yield Label("SCREEN FILTERS     Tab to move · Enter to apply")
+            with VerticalScroll():
+                for field, options in [
+                    ("side", ["Long", "Short"]),
+                    ("session", ["Pre", "Opening", "Intraday", "Post", "Closed"]),
+                ]:
+                    yield Select(
+                        [(f"{field.title()} · {value or 'Any'}", value) for value in [""] + options],
+                        id=field,
+                        value=self.initial.get(field, ""),
+                        compact=True,
+                        allow_blank=False,
+                    )
+                for field, label in self.fields.items():
+                    yield Label(label, classes="hint")
+                    yield Input(
+                        value=str(self.initial.get(field, "")), id=field, compact=True, max_length=40
+                    )
+                yield Button("Apply", variant="primary")
+            yield Label("Esc  Cancel", id="error")
+
+    def key_escape(self):
+        self.dismiss(None)
+
+    @on(Input.Submitted)
+    @on(Button.Pressed)
+    def apply_changes(self):
+        filters = {}
+        try:
+            for key in ("side", "session"):
+                v = self.query_one("#" + key, Select).value
+                if v:
+                    filters[key] = v
+            for k in self.fields:
+                val = self.query_one("#" + k, Input).value.strip()
+                if val:
+                    if k in ("sector", "name"):
+                        filters[k] = val
+                    else:
+                        n = float(val)
+                        if not isfinite(n) or n < 0:
+                            raise ValueError()
+                        filters[k] = n
+            if filters.get("price", 5) > filters.get("max_price", float("inf")) or filters.get(
+                "cap_min", 0
+            ) >= filters.get("cap_max", float("inf")):
+                raise ValueError()
+        except ValueError:
+            self.query_one("#error", Label).update("Check numeric values and min / max.")
+            return
+        self.dismiss(filters)
+
+
+def value(n, suffix="", sign=False):
+    return "—" if n is None else (f"{n:+.2f}" if sign else f"{n:.2f}") + suffix
+
+
+def money(n):
+    if n is None:
+        return "—"
+    for divisor, unit in [(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")]:
+        if abs(n) >= divisor:
+            return f"${n / divisor:.1f}{unit}"
+    return f"${n:.2f}"
+
+
+def trend(palette, n):
+    return palette.muted if n is None or n == 0 else palette.up if n > 0 else palette.down
+
+
+def when(report):
+    dt = datetime.fromisoformat(report["stamp"]).astimezone(ET)
+    return dt.strftime("%H:%M" if dt.date() == datetime.now(ET).date() else "%d %b %y")
+
+
+def block(palette, t, title, content):
+    t.append("\n" + title.upper() + "\n", "bold " + palette.heading)
+    t.append(str(content).strip() + "\n", palette.foreground)
+
+
+def inspector(palette, q, report, note, old=False):
+    t = Text()
+    symbol = q["symbol"] if q else report["symbol"] if report else ""
+    t.append(symbol + "  ", "bold " + palette.primary)
+    if q:
+        t.append(q["name"] + "\n", palette.bold)
+        t.append(q["sector"] + " · " + money(q["cap"]) + "\n", palette.muted)
+        t.append("\n" + money(q["price"]) + "   ", palette.bold)
+        t.append(value(q["change"], "%", True) + "   " + q["side"] + "\n", trend(palette, q["change"]))
+        if old or q["stale"]:
+            t.append("CACHED / STALE\n", palette.down)
+        t.append(f"{q['session']} · {q['feed']}\n", palette.muted)
+        if q.get("stamp_kind") and q.get("stamp"):
+            t.append(f"{q['stamp_kind']} · {q['stamp'][11:16]} ET\n", palette.muted)
+        if q.get("iex"):
+            t.append(f"IEX last  {money(q['iex'][0])} · {q['iex'][1][11:19]} ET\n", palette.primary)
+        if q["side"] == "Short":
+            t.append("Borrow unverified · research only\n", palette.heading)
+    if note:
+        block(palette, t, "Watch note", note)
+    if report:
+        block(
+            palette,
+            t,
+            f"{report['agent']} · {when(report)} · {report['status']}",
+            report["summary"][:340],
+        )
+    if q:
+        t.append("\nMARKET DATA\n", "bold " + palette.heading)
+        for key, v in [
+            ("Gap", value(q["gap"], "%", True)),
+            ("RVOL", value(q["rvol"], "×")),
+            ("vs SPY", value(q["rs"], " pp", True)),
+            ("ADV20", money(q["adv"])),
+            ("Turnover", money(q["dollars"])),
+            ("VWAP", money(q["vwap"])),
+            ("ATR", money(q["atr"])),
+            ("Range / ATR", value(q["expansion"], "×")),
+        ]:
+            t.append(f"{key:<15}", palette.muted).append(v + "\n", palette.foreground)
+        t.append(f"RVOL · {q['rv_kind']}\n", palette.muted)
+        if q["score"] is not None:
+            t.append(f"\nSCORE   {q['score']:.1f} / 100\n", "bold " + palette.heading)
+            for k, v in q["parts"].items():
+                t.append(f"{k:<21}", palette.muted).append(
+                    ("—" if v is None else f"{v:g}") + f" / {WEIGHTS[k]}\n"
+                )
+            if q["coverage"] < 100:
+                t.append(f"Partial inputs · {q['coverage']} pts covered\n", palette.heading)
+    return t
+
+
+def reader(palette, report, tab, history, thread):
+    t = Text()
+    t.append(report["symbol"] + "   ", "bold " + palette.primary).append(
+        report["status"].upper() + "   ", palette.priority(report["status"])
+    )
+    t.append(f"{report['agent'].title()} · {report['stamp'][:16].replace('T', ' ')} ET\n", palette.muted)
+    sections = parse(report["body"])
+    for i, name in enumerate(["Summary", "Full", "Sources", "History", "Discuss"]):
+        t.append(
+            " " + name + " ",
+            f"bold {palette.on_primary} on {palette.primary}" if i == tab else palette.muted,
+        )
+    t.append("\n")
+    if tab == 0:
+        for key in (
+            "Summary",
+            "Catalyst",
+            "Why Today",
+            "Confidence",
+            "First rejection",
+            "First Rejection",
+            "Outlook",
+            "What to watch",
+            "Changes",
+        ):
+            if sections.get(key):
+                block(palette, t, key, sections[key])
+        if "insufficient_evidence" in sections.get("Forecast", ""):
+            block(palette, t, "Forecast", "Insufficient evidence")
+    if tab == 1:
+        for key, content in sections.items():
+            if key != "Status":
+                block(palette, t, key, content.replace("**", ""))
+    if tab == 2:
+        block(palette, t, "Sources", sections.get("Sources", "No sources recorded"))
+    if tab == 3:
+        t.append("\nH  Open a previous version\n", palette.primary)
+        for r in history:
+            marker = "› " if r["path"] == report["path"] else "  "
+            t.append(
+                "\n" + marker + r["stamp"][:16].replace("T", " ") + f"  {r['agent']}  {r['status']}\n",
+                palette.heading,
+            )
+            t.append(r["summary"][:150] + "\n")
+    if tab == 4:
+        t.append("\n/  Ask Sol Medium about this report\n", palette.primary)
+        for m in thread:
+            block(palette, t, "You", m["question"])
+            block(palette, t, "Sol", m["answer"])
+    return t
+
+
+def table_line(palette, width, symbol="", q=None, review="", checked=False, index=0, active=False):
+    header = not symbol
+    text = Text(no_wrap=True, overflow="crop")
+    text.append("  " if header else "› " if active else "  ", palette.primary)
+    text.append(
+        "    " if header else "[×] " if checked else "[ ] ",
+        palette.primary if checked else palette.muted,
+    )
+    if width >= 66:
+        text.append(" #  " if header else f"{index:2}  ", palette.muted)
+    text.append("Ticker  " if header else f"{symbol:<8}", palette.muted if header else palette.bold)
+    q = q or {}
+    cells = [
+        ("Last", money(q.get("price")), 10, palette.foreground, 53),
+        ("Move", value(q.get("change"), "%", True), 9, trend(palette, q.get("change")), 0),
+        ("Gap", value(q.get("gap"), "%", True), 9, trend(palette, q.get("gap")), 73),
+        ("RVOL", value(q.get("rvol"), "×"), 8, palette.foreground, 40),
+        ("vs SPY", value(q.get("rs"), "", True), 8, trend(palette, q.get("rs")), 87),
+        ("Score", f"{q['score']:.1f}" if q.get("score") is not None else "—", 7, palette.heading, 0),
+        (
+            "Review",
+            review,
+            10,
+            palette.primary
+            if review in ("Ready", "Running", "Queued")
+            else palette.down
+            if review == "Failed"
+            else palette.muted,
+            49,
+        ),
+    ]
+    for label, v, n, c, minimum in cells:
+        if width >= minimum:
+            text.append((label if header else v).rjust(n), palette.muted if header else c)
+    text.pad_right(max(0, width - text.cell_len))
+    text.truncate(width)
+    if active:
+        text.stylize("on " + palette.active)
+    return text

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=TradingView (Noctalia)
+Comment=TradingView with experimental Noctalia chart colours
+Exec="/path/to/acmflow/noctalia-tradingview/launch" %U
+Terminal=false
+Type=Application
+Icon=tradingview
+StartupWMClass=TradingView
+Categories=Office;Finance;

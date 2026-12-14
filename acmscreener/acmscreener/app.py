@@ -1,0 +1,1011 @@
+import asyncio
+import json
+import sqlite3
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+
+import httpx
+from rich.text import Text
+from textual import events
+from textual.app import App
+from textual.containers import Horizontal, VerticalScroll
+from textual.widgets import Static
+
+from . import research
+from .core import ET, PRESETS, rank
+from .market import Market
+from .palette import Palette, noctalia_path, read_noctalia
+from .research import SYMBOL, VAULT, Store, atomic
+from .views import (
+    PAGES,
+    Filters,
+    Menu,
+    Prompt,
+    block,
+    inspector,
+    money,
+    reader,
+    table_line,
+    trend,
+    value,
+    when,
+)
+
+
+class Desk(App):
+    TITLE = "ACMScreener"
+    CSS = """
+    Screen {background:$background;color:$foreground;}
+    Static {height:auto;}
+    #brand,#tabs,#status,#keys,#strip {height:1;padding:0 1;}
+    #brand,#tabs,#keys {background:$surface;}
+    #tabs {margin-bottom:1;}
+    #strip {color:$desk-muted;}
+    #content {height:1fr;}
+    #grid {width:61%;height:100%;padding:0 1 0 0;}
+    #scroll {width:1fr;height:100%;border-left:solid $desk-border;padding:0 2;scrollbar-size:1 1;}
+    #details {height:auto;}
+    #status {color:$desk-muted;}
+    ModalScreen {align:center middle;background:$background 65%;}
+    .dialog {width:62;max-width:95%;height:auto;max-height:90%;background:$surface;
+             border:round $primary;padding:1 2;}
+    .dialog Label {color:$accent;height:auto;}
+    .dialog .hint {color:$desk-muted;}
+    OptionList {max-height:16;height:auto;background:$background;}
+    #filters {height:90%;}
+    #filters VerticalScroll {height:1fr;}
+    Input,Select {background:$background;color:$foreground;}
+    Input:focus {border:tall $primary;}
+    #error {color:$error;}
+    """
+    BINDINGS = (("ctrl+c", "quit", "Quit"),)
+
+    def __init__(self, home=None, vault=VAULT, public=False, offline=False):
+        super().__init__()
+        self.palette_path = noctalia_path()
+        self.palette = Palette()
+        self.register_theme(self.palette.theme("acmscreener"))
+        self.theme = "acmscreener"
+        self.refresh_palette()
+        self.home = home or Path.home() / ".local/share/acmscreener"
+        self.cache = (home / "cache") if home else Path.home() / ".cache/acmscreener"
+        self.store = Store(self.home, vault)
+        self.market = Market(self.cache / "daily", public)
+        self.offline = offline
+        self.watch = self.store.get("watch", {})
+        self.presets = {**PRESETS, **self.store.get("presets", {})}
+        self.preset = self.store.get("preset", "All liquid")
+        self.filters = self.store.get("filters", {})
+        self.reports = self.store.latest()
+        self.data = {}
+        self.quotes = {}
+        self.page = 0
+        self.cursor = [""] * 4
+        self.marked = {}
+        self.mark_index = 0
+        self.panel = False
+        self.full = False
+        self.tab = 0
+        self.version = None
+        self.search = [""] * 4
+        self.inbox = "All"
+        self.offset = 0
+        self.jobs = deque()
+        self.running = None
+        self.failed = {}
+        self.runner = None
+        self.activity = ""
+        self.last_error = ""
+        self.refresh_task = None
+        self.stale = True
+        self.frozen = None
+        self.row_map = {}
+        self.anchor = None
+        self.research_task = None
+        self.watch_task = None
+        self.live = {}
+
+    def compose(self):
+        yield Static(id="brand")
+        yield Static(id="tabs")
+        yield Static(id="strip")
+        with Horizontal(id="content"):
+            yield Static(id="grid")
+            with VerticalScroll(id="scroll", can_focus=False):
+                yield Static(id="details")
+        yield Static(id="status")
+        yield Static(id="keys")
+
+    def on_mount(self):
+        self.elements = {w.id: w for w in self.query(Static)}
+        self.scroll = self.query_one("#scroll", VerticalScroll)
+        try:
+            self.load_data(json.loads((self.cache / "screen.json").read_text()))
+        except (OSError, KeyError, TypeError, ValueError):
+            self.data = {}
+            self.quotes = {}
+        self.draw()
+        self.call_after_refresh(self.draw)
+        if not self.offline:
+            self.refresh_scan()
+            self.set_interval(90, self.poll)
+            self.set_interval(30, self.watch_poll)
+        self.set_interval(5, self.tick)
+        self.set_interval(2, self.refresh_palette)
+
+    def refresh_palette(self):
+        try:
+            palette = read_noctalia(self.palette_path)
+        except FileNotFoundError:
+            palette = Palette()
+        except (OSError, ValueError, KeyError):
+            return
+        if palette == self.palette:
+            return
+        self.palette = palette
+        previous = self.theme
+        if palette == Palette():
+            name = "acmscreener"
+        else:
+            # Textual re-applies CSS when the active theme name changes.
+            name = "noctalia-alt" if previous == "noctalia" else "noctalia"
+            self.register_theme(palette.theme(name))
+        self.theme = name
+        if previous != "acmscreener":
+            self.unregister_theme(previous)
+        self.draw()
+
+    def tick(self):
+        if (
+            self.data
+            and (datetime.now(ET) - datetime.fromisoformat(self.data["time"])).total_seconds() > 240
+        ):
+            self.stale = True
+        self.draw()
+
+    def on_resize(self, event):
+        if hasattr(self, "elements"):
+            self.call_after_refresh(self.draw)
+
+    def poll(self):
+        if not self.refresh_task or self.refresh_task.done():
+            self.refresh_scan()
+
+    def watch_poll(self):
+        if self.page != 1 or self.offline or (self.watch_task and not self.watch_task.done()):
+            return
+        self.watch_task = asyncio.create_task(self.watch_refresh())
+
+    async def watch_refresh(self):
+        tickers = list(dict.fromkeys([self.symbol, *self.watch]))
+        tickers = [s for s in tickers if s in self.watch][:15]
+        self.live.update(await self.market.watch_quotes(tickers))
+        self.draw()
+
+    def watch_display(self, s):
+        live = self.live.get(s)
+        if not live:
+            return ("—", "—", "Waiting" if not self.offline else "Offline")
+        dt = datetime.fromisoformat(live["stamp"])
+        age = (datetime.now(ET) - dt).total_seconds()
+        state = "Recent" if live["realtime"] and 0 <= age < 180 else "Delayed" if age < 1200 else "Stale"
+        return money(live["price"]), value(live["change"], "%", True), state + " " + dt.strftime("%H:%M")
+
+    def refresh_scan(self):
+        if self.offline:
+            return
+        if self.refresh_task and not self.refresh_task.done():
+            self.refresh_task.cancel()
+        self.refresh_task = asyncio.create_task(self.fetch())
+
+    def progress(self, msg):
+        self.activity = msg
+        self.draw()
+
+    async def fetch(self):
+        try:
+            data = await self.market.scan(
+                list(self.watch), dict(self.filters), self.progress, list(self.marked)
+            )
+            atomic(self.cache / "screen.json", json.dumps(data))
+            self.load_data(data)
+            self.stale = False
+            self.last_error = ""
+        except asyncio.CancelledError:
+            return
+        except (
+            httpx.HTTPError,
+            OSError,
+            sqlite3.Error,
+            ValueError,
+            LookupError,
+            TypeError,
+            ArithmeticError,
+        ) as e:
+            self.stale = True
+            self.last_error = f"{type(e).__name__} · {str(e)[:110]}"
+        self.progress("")
+
+    def load_data(self, data):
+        self.data = data
+        self.quotes = {q["symbol"]: q for q in data["rows"]}
+        self.quotes.update(data["indices"])
+        for q in self.quotes.values():
+            q["feed"] = data["feed"]
+            q["scanned"] = data["time"]
+
+    def status(self, s):
+        if self.running and self.running["symbol"] == s:
+            return "Running"
+        if any(job["symbol"] == s for job in self.jobs):
+            return "Queued"
+        if s in self.failed:
+            return "Failed"
+        if s in self.reports:
+            r = self.reports[s]
+            if r["stamp"][:10] != str(datetime.now(ET).date()):
+                return "Archive"
+            return "Ready" if r["unread"] else r["status"].title()
+        return "—"
+
+    def symbols(self):
+        if self.page == 0:
+            symbols = (
+                self.frozen
+                if self.frozen is not None
+                else [q["symbol"] for q in rank(self.data.get("rows", []), self.filters)]
+            )
+        elif self.page == 1:
+            symbols = list(self.watch)
+        elif self.page == 2:
+            symbols = list(self.reports)
+            if self.inbox == "Unread":
+                symbols = [
+                    s for s in symbols if self.reports[s]["unread"] or self.full and s == self.cursor[2]
+                ]
+            elif self.inbox != "All":
+                symbols = [s for s in symbols if self.reports[s]["status"] == self.inbox.lower()]
+        else:
+            symbols = list(self.data.get("indices", {}))
+        return [s for s in symbols if self.search[self.page] in s]
+
+    @property
+    def symbol(self):
+        return self.cursor[self.page]
+
+    def split_selection(self):
+        skipped = [s for s in self.marked if self.status(s) in ("Queued", "Running")]
+        reuse = [s for s in self.marked if s not in skipped and self.store.reusable(self.quotes.get(s))]
+        new = [s for s in self.marked if s not in skipped + reuse]
+        return new, reuse, skipped
+
+    def selection(self):
+        palette = self.palette
+        new, reuse, pending = self.split_selection()
+        t = Text(f"{len(self.marked)} SELECTED\n", style="bold " + palette.primary)
+        t.append("  ".join(self.marked) + "\n", palette.bold)
+        block(
+            palette,
+            t,
+            "Sol Medium · intraday",
+            f"{len(new)} new  ·  {len(reuse)} reusable  ·  {len(pending)} active",
+        )
+        if new:
+            t.append("New   " + ", ".join(new) + "\n", palette.muted)
+        if reuse:
+            t.append("Saved " + ", ".join(reuse) + "\n", palette.muted)
+        t.append("\n")
+        for i, label in enumerate(self.choices(new)):
+            t.append(
+                (" › " if self.mark_index == i else "   ") + label + " \n",
+                f"bold {palette.primary} on {palette.active}" if self.mark_index == i else palette.muted,
+            )
+        t.append("\nTab  Choose action\nEsc  Clear selection", palette.muted)
+        return t
+
+    def choices(self, new):
+        return [
+            f"Run {len(new)} Sol review" + ("s" if len(new) != 1 else "")
+            if new
+            else "Open saved reviews",
+            "Add to watchlist",
+            "Compare metrics",
+            "Clear selection",
+        ]
+
+    def market_view(self):
+        palette = self.palette
+        t = Text("MARKET BRIEF\n", "bold " + palette.heading)
+        d = self.data
+        if d:
+            t.append(f"{d['day']} · {d['session']} · ET\n", palette.muted)
+            block(
+                palette,
+                t,
+                "Coverage",
+                f"{d['universe']:,} instruments · {d['matched']:,} matched\n"
+                f"{len(d['rows'])} shortlisted incl. watchlist\n{d['missing']} missing ADV20",
+            )
+            block(palette, t, "Feed", d["feed"] + "\n" + (d.get("alpaca") or "Public data only"))
+            block(
+                palette,
+                t,
+                "Scheduled earnings · Nasdaq",
+                "\n".join(f"{s:<7} {timing}  {eps}" for s, timing, eps in d["events"][:35])
+                or "No calendar data",
+            )
+        return t
+
+    def grid_text(self, symbols, width, height):
+        palette = self.palette
+        t = Text(no_wrap=True, overflow="crop")
+        self.row_map = {}
+        if not symbols:
+            msg = (
+                "Loading market data…"
+                if self.activity and not self.data
+                else "No matches · F filters / Esc clears search"
+            )
+            if self.page == 1:
+                msg = "Empty watchlist · + adds a ticker"
+            elif self.page == 2:
+                msg = "No reports · / search · F filter"
+            return Text("\n  " + msg, palette.muted)
+        cursor = symbols.index(self.symbol)
+        shown = max(1, height - 1)
+        self.offset = min(
+            max(0, len(symbols) - shown), max(0, min(self.offset, cursor), cursor - shown + 1)
+        )
+        if self.page == 1:
+            heading = "  TICKER       LAST      MOVE   NASDAQ · ET      REVIEW"
+            t.append(heading + ("     NOTE" if width >= 64 else ""), palette.muted)
+        elif self.page == 2:
+            t.append("  TICKER    PRIORITY   REVIEWED   SUMMARY", palette.muted)
+        else:
+            t.append_text(table_line(palette, width))
+        for pos, s in enumerate(symbols[self.offset : self.offset + shown], 1):
+            self.row_map[pos] = s
+            active = s == self.symbol
+            t.append("\n")
+            if self.page == 1:
+                price, change, stamp = self.watch_display(s)
+                line = Text("› " if active else "  ", palette.primary)
+                line.append(f"{s:<7} {price:>9} ", palette.bold)
+                line.append(f"{change:>9}   ", trend(palette, (self.live.get(s) or {}).get("change")))
+                line.append(f"{stamp:<16} {self.status(s):<10} {self.watch.get(s, '')}", palette.muted)
+                line.pad_right(max(0, width - line.cell_len))
+                line.truncate(width, overflow="ellipsis")
+                if active:
+                    line.stylize("on " + palette.active)
+            elif self.page == 2:
+                r = self.reports[s]
+                line = Text("› " if active else "  ", palette.primary)
+                line.append(f"{s:<8} ", palette.bold).append(
+                    f"{r['status'].upper():<9} ", palette.priority(r["status"])
+                )
+                line.append(f"{when(r):<9} ", palette.muted).append(
+                    ("• " if r["unread"] else "") + " ".join(r["summary"].split())
+                )
+                line.pad_right(max(0, width - line.cell_len))
+                line.truncate(width, overflow="ellipsis")
+                if active:
+                    line.stylize("on " + palette.active)
+            else:
+                line = table_line(
+                    palette,
+                    width,
+                    s,
+                    self.quotes.get(s),
+                    self.status(s),
+                    s in self.marked,
+                    pos + self.offset,
+                    active,
+                )
+            t.append_text(line)
+        return t
+
+    def draw(self):
+        if not hasattr(self, "elements") or not self.is_running:
+            return
+        palette = self.palette
+        width = self.size.width
+        symbols = self.symbols()
+        if self.symbol not in symbols and not (self.full and self.symbol):
+            self.cursor[self.page] = symbols[0] if symbols else ""
+        s = self.symbol
+        q = self.quotes.get(s)
+        report = self.version or self.reports.get(s)
+        d = self.data
+
+        def line(id, t):
+            t.no_wrap = True
+            t.overflow = "ellipsis"
+            self.elements[id].update(t)
+
+        top = Text("ACM", "bold " + palette.heading).append("SCREENER   ", palette.bold)
+        if d:
+            top.append(
+                d["session"].upper() + " · " + d.get("asof", d["time"])[11:16] + " ET   ",
+                palette.primary,
+            )
+            top.append(
+                "STALE / CACHED" if self.stale else d["feed"],
+                palette.down if self.stale else palette.muted,
+            )
+            if width > 99 and "SPY" in d["indices"]:
+                spy = d["indices"]["SPY"]["change"]
+                top.append("   SPY " + value(spy, "%", True), trend(palette, spy))
+        if self.running:
+            top.append(f"   Sol · {self.running['symbol']} +{len(self.jobs)}", palette.heading)
+        line("brand", top)
+        unread = sum(r["unread"] for r in self.reports.values())
+        nav = Text()
+        self.nav_map = []
+        for i, name in enumerate(PAGES):
+            self.nav_map.append(nav.cell_len)
+            nav.append(
+                f" {i + 1} {name}" + (f" ({unread})" if i == 2 and unread else "") + " ",
+                f"bold {palette.on_primary} on {palette.primary}" if i == self.page else palette.muted,
+            )
+        if width > 90:
+            nav.append("    ? Help    Q Quit", palette.muted)
+        line("tabs", nav)
+        strip = Text()
+        if self.marked:
+            new, reuse, busy = self.split_selection()
+            strip.append(f"{len(self.marked)} selected  ", palette.primary)
+            strip.append("Enter · " + self.choices(new)[self.mark_index] + "   ", palette.heading)
+            strip.append(
+                f"{len(reuse)} saved · {len(busy)} active  " + ", ".join(self.marked), palette.muted
+            )
+        elif self.page == 0:
+            strip.append(f"{self.preset}  ", palette.heading)
+            strip.append(
+                f"{len(symbols)} results  ·  ≥ ${max(5, self.filters.get('price', 5)):g}  ·  ADV20 ≥ ${max(20, self.filters.get('adv', 20)):g}M",
+                palette.muted,
+            )
+            for k, v in self.filters.items():
+                if k not in ("adv", "price"):
+                    strip.append(f"  {k} {v}", palette.primary)
+        else:
+            strip.append(
+                ["", "Watchlist", self.inbox + " reviews", "Benchmarks & sectors"][self.page],
+                palette.heading,
+            )
+            strip.append(f"   {len(symbols)} symbols", palette.muted)
+        if self.search[self.page]:
+            strip.append("   / " + self.search[self.page], palette.primary)
+        line("strip", strip)
+        compact = width < 104
+        show_grid = not self.full and not (compact and self.panel)
+        show_panel = self.full or self.panel or not compact
+        grid = self.elements["grid"]
+        grid.display = show_grid
+        self.scroll.display = show_panel
+        grid_width = int(width * 0.61) if show_panel else width
+        if show_grid:
+            grid.styles.width = grid_width
+            grid.update(self.grid_text(symbols, grid_width - 1, max(3, self.size.height - 6)))
+        if show_panel:
+            if self.marked:
+                content = self.selection()
+            elif self.page == 3:
+                content = self.market_view()
+            elif report and (self.page == 2 or self.full):
+                content = reader(
+                    palette, report, self.tab, self.store.history(s), self.store.thread(report["path"])
+                )
+            elif q or report:
+                content = inspector(palette, q, report, self.watch.get(s), self.stale)
+            else:
+                content = Text(
+                    s + "\nWaiting for data" if s else "Select a ticker to inspect it.", palette.muted
+                )
+            if self.page == 1 and self.live.get(s) and not self.marked and not self.full:
+                price, change, stamp = self.watch_display(s)
+                w = self.live[s]
+                lead = Text(f"NASDAQ   {price}  {change}   {stamp} ET\n", palette.primary)
+                lead.append(
+                    f"Bid {w['bid'] or '—'}   Ask {w['ask'] or '—'}\n\nDELAYED SCAN\n", palette.muted
+                )
+                content = lead + content
+            self.elements["details"].update(content)
+            anchor = (
+                self.page,
+                s,
+                self.tab,
+                self.full,
+                self.mark_index,
+                bool(self.marked),
+                report["path"] if report else "",
+            )
+            if self.anchor != anchor:
+                self.scroll.scroll_home(animate=False)
+                self.anchor = anchor
+        status = self.activity or self.last_error or self.failed.get(s) or ""
+        if not status and d:
+            status = (
+                f"{d['matched']:,} matched · {len(d['rows'])} checked · {d['missing']} missing ADV20"
+            )
+            if d.get("alpaca"):
+                status += "  ·  " + d["alpaca"]
+        if self.running:
+            status = (
+                f"Sol Medium · {self.running['symbol']} running · {len(self.jobs)} queued    X manage  "
+                + status
+            )
+        elif self.page == 1 and not self.last_error and not self.activity:
+            status = "Nasdaq quotes · 30s polling · focus + first 14  |  Space selects · + adds a ticker"
+        line(
+            "status",
+            Text(status, palette.down if self.last_error or s in self.failed else palette.muted),
+        )
+        if self.marked:
+            hints = "Space Toggle   Enter Confirm   Tab Actions   Esc Clear"
+        elif self.page == 3:
+            hints = "Tab Brief   PgUp/PgDn Scroll   R Refresh   Esc Back"
+        elif self.page == 2 or self.full and report:
+            hints = (
+                "←→ Sections   ↑↓ Ticker   H History   / Discuss   Esc Back"
+                if self.full
+                else "Enter Read   / Find   F Filter   H History   ←→ Sections"
+            )
+        elif self.panel or self.full:
+            hints = "PgUp/PgDn Scroll   Space Select   Esc Back"
+        else:
+            hints = (
+                "Space Select   Enter Open   W Watch   "
+                + ("P Presets   F Filters" if self.page == 0 else "+ Add   N Note")
+                + "   / Find"
+            )
+        line("keys", Text(hints, palette.primary))
+
+    def open_report(self, r):
+        self.full = True
+        self.tab = 0
+        self.version = r
+        self.store.mark_read(r["path"])
+        self.reports = self.store.latest()
+        self.draw()
+
+    def history_menu(self):
+        versions = self.store.history(self.symbol)
+        if versions:
+            self.push_screen(
+                Menu(
+                    "REVIEW HISTORY · " + self.symbol,
+                    [
+                        f"{r['stamp'][:16].replace('T', ' ')}   {r['agent']}   {r['status']}"
+                        for r in versions
+                    ],
+                ),
+                lambda i: self.open_report(versions[i]) if i is not None else None,
+            )
+
+    def set_page(self, p):
+        self.frozen = None
+        self.page = p
+        self.marked.clear()
+        self.mark_index = 0
+        self.panel = self.full = False
+        self.tab = self.offset = 0
+        self.version = None
+        self.draw()
+        self.watch_poll()
+
+    def move(self, n):
+        symbols = self.symbols()
+        if not symbols:
+            return
+        index = symbols.index(self.symbol) if self.symbol in symbols else 0
+        self.cursor[self.page] = symbols[max(0, min(len(symbols) - 1, index + n))]
+        self.version = None
+        if self.full and self.symbol in self.reports:
+            self.open_report(self.reports[self.symbol])
+        elif self.full:
+            self.full = False
+        self.draw()
+
+    def toggle(self):
+        s = self.symbol
+        if not s or self.page > 1:
+            return
+        if not self.marked and self.page == 0:
+            self.frozen = self.symbols()
+        self.full = self.panel = False
+        self.version = None
+        if s in self.marked:
+            del self.marked[s]
+        else:
+            self.marked[s] = True
+        if not self.marked:
+            self.frozen = None
+        self.mark_index = 0
+        self.draw()
+
+    def select_action(self):
+        if not self.marked:
+            return
+        new, reused, busy = self.split_selection()
+        if self.mark_index == 1:
+            for s in self.marked:
+                self.watch.setdefault(s, "")
+            self.save_watch()
+        elif self.mark_index == 2:
+            lines = []
+            for s in self.marked:
+                q = self.quotes.get(s)
+                if q:
+                    lines.append(
+                        f"{s:<7} {value(q['change'], '%', True):>8} {value(q['rvol'], '×'):>8} {value(q['rs'], '', True):>8}  {q['sector']}"
+                    )
+            self.push_screen(Menu("Compare · Move     RVOL    vs SPY    Sector", lines or ["No data"]))
+            return
+        elif self.mark_index == 0:
+            if new:
+                if not self.enqueue(new):
+                    return
+            elif reused:
+                self.cursor[self.page] = reused[0]
+                self.open_report(self.reports[reused[0]])
+            elif busy:
+                self.manage_jobs()
+        self.marked.clear()
+        self.frozen = None
+        self.mark_index = 0
+        self.panel = False
+        self.draw()
+
+    def enqueue(self, syms, question="", report=None):
+        if self.offline:
+            self.notify("Offline mode · reviews and follow-ups are disabled")
+            return False
+        if not question and (
+            self.stale or any(s not in self.quotes or self.quotes[s]["stale"] for s in syms)
+        ):
+            self.notify(
+                "Refresh first. At least one selection has stale or missing market data.",
+                severity="warning",
+            )
+            return False
+        context = {
+            s: round(q["change"], 2)
+            for s, q in self.data.get("indices", {}).items()
+            if not self.stale and not q["stale"]
+        }
+        for s in syms:
+            if self.status(s) in ("Running", "Queued"):
+                self.notify(s + " is already queued")
+                continue
+            old = report or self.reports.get(s)
+            q = self.quotes.get(s) if not self.stale else None
+            if q and q["stale"]:
+                q = None
+            if q and self.live.get(s):
+                q = {**q, "separate_nasdaq_watch_quote": self.live[s]}
+            self.jobs.append(
+                {
+                    "symbol": s,
+                    "snapshot": q or {"symbol": s, "data": "No fresh scan"},
+                    "context": context if not self.stale else {},
+                    "question": question,
+                    "previous": old["body"] if old else "",
+                    "path": old["path"] if old else "",
+                }
+            )
+            self.failed.pop(s, None)
+        if not self.runner or self.runner.done():
+            self.runner = asyncio.create_task(self.process_jobs())
+        self.draw()
+        return True
+
+    async def process_jobs(self):
+        while self.jobs:
+            job = self.running = self.jobs.popleft()
+            s = job["symbol"]
+            self.draw()
+            try:
+                thread = [(m["question"], m["answer"]) for m in self.store.thread(job["path"])]
+                self.research_task = asyncio.create_task(
+                    research.review(
+                        job["snapshot"], job["context"], job["previous"], job["question"], thread
+                    )
+                )
+                result = await self.research_task
+                if job["question"]:
+                    self.store.reply(job["path"], job["question"], result["answer"])
+                    if self.version and self.version["path"] == job["path"] and self.tab == 4:
+                        self.call_after_refresh(self.scroll.scroll_end, animate=False)
+                else:
+                    self.store.save(job["snapshot"], result)
+                    self.reports = self.store.latest()
+                self.notify(f"{s} · " + ("Reply saved" if job["question"] else "Review ready"))
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                self.notify(s + " cancelled")
+            except (OSError, sqlite3.Error, RuntimeError, ValueError, LookupError, TypeError) as exc:
+                self.failed[s] = str(exc) or "Review timed out"
+                self.notify(f"{s} · {self.failed[s]}", severity="error", timeout=8)
+            finally:
+                self.running = self.research_task = None
+                self.draw()
+
+    def manage_jobs(self):
+        jobs = ([self.running] if self.running else []) + list(self.jobs)
+        if not jobs:
+            self.notify("Research queue is empty")
+            return
+
+        def cancel(i):
+            if i is None:
+                return
+            job = jobs[i]
+            if job is self.running and self.research_task:
+                self.research_task.cancel()
+            elif job in self.jobs:
+                self.jobs.remove(job)
+            self.draw()
+
+        self.push_screen(
+            Menu(
+                "SOL MEDIUM · Choose a job to cancel",
+                [("Running " if job is self.running else "Queued  ") + job["symbol"] for job in jobs],
+            ),
+            cancel,
+        )
+
+    def save_watch(self):
+        self.store.put("watch", self.watch)
+        self.draw()
+        self.watch_poll()
+
+    def add_symbol(self, text):
+        if not text:
+            return
+        s = text.upper()
+        if not SYMBOL.fullmatch(s):
+            self.notify("Enter one US ticker", severity="warning")
+            return
+        self.watch.setdefault(s, "")
+        self.cursor[1] = s
+        self.search[1] = ""
+        self.save_watch()
+        self.refresh_scan()
+
+    def note(self, s, text):
+        if text is not None:
+            self.watch[s] = text
+            self.save_watch()
+
+    def filter_changed(self, filters):
+        if filters is None:
+            return
+        name = filters.pop("name", "")
+        if name in PRESETS and filters != PRESETS[name]:
+            self.notify("Choose a different name for a custom preset")
+            return
+        if name and name not in PRESETS:
+            saved = self.store.get("presets", {})
+            saved[name] = filters
+            self.store.put("presets", saved)
+            self.presets.update(saved)
+        self.filters = filters
+        self.preset = name or ("Custom" if filters else "All liquid")
+        self.store.put("filters", filters)
+        self.store.put("preset", self.preset)
+        self.search[0] = ""
+        self.marked.clear()
+        self.mark_index = 0
+        self.draw()
+        self.refresh_scan()
+
+    def filter_reports(self, i):
+        if i is not None:
+            self.inbox = ["All", "Unread", "Advance", "Watch", "Reject"][i]
+            self.draw()
+
+    def search_changed(self, v):
+        if v is not None:
+            self.search[self.page] = v.upper()
+            self.draw()
+
+    def enter(self):
+        s = self.symbol
+        if self.marked:
+            self.select_action()
+        elif self.page == 3:
+            self.panel = not self.panel
+        elif s:
+            if self.full and self.tab == 3:
+                self.history_menu()
+            elif self.full and self.tab == 4:
+                self.ask()
+            elif s in self.reports:
+                if not self.full:
+                    self.open_report(self.reports[s])
+            elif self.full or self.panel:
+                self.toggle()
+            else:
+                self.full = True
+        self.draw()
+
+    def ask(self):
+        r = self.version or self.reports.get(self.symbol)
+        if r:
+            self.tab = 4
+            self.draw()
+            self.push_screen(
+                Prompt(
+                    f"Ask Sol Medium · {r['symbol']} · Enter sends 1 request",
+                    hint="Ask about this report…",
+                ),
+                lambda question: self.enqueue([r["symbol"]], question, r) if question else None,
+            )
+
+    def escape(self):
+        if self.marked:
+            self.marked.clear()
+            self.frozen = None
+            self.mark_index = 0
+            self.panel = False
+        elif self.full or self.panel:
+            self.full = self.panel = False
+            self.version = None
+            self.tab = 0
+        elif self.search[self.page]:
+            self.search[self.page] = ""
+        elif self.page != 0:
+            self.set_page(0)
+        self.draw()
+
+    def on_click(self, event: events.Click):
+        if self.screen is not self.screen_stack[0]:
+            return
+        x, y = event.screen_x, event.screen_y
+        if y == 1:
+            for i, start in reversed(list(enumerate(self.nav_map))):
+                if x - 1 >= start:
+                    self.set_page(i)
+                    break
+        grid = self.elements["grid"]
+        if grid.display and grid.region.contains(x, y):
+            s = self.row_map.get(y - grid.region.y)
+            if s:
+                self.cursor[self.page] = s
+                if x < 6 and self.page < 2:
+                    self.toggle()
+                elif event.chain >= 2 and not self.marked:
+                    self.enter()
+                self.draw()
+
+    def on_key(self, event: events.Key):
+        if len(self.screen_stack) > 1:
+            return
+        k = event.key
+        ch = event.character
+        s = self.symbol
+        if ch in ("1", "2", "3", "4"):
+            self.set_page(int(ch) - 1)
+        elif k in ("q", "ctrl+c"):
+            self.action_quit()
+        elif k == "escape":
+            self.escape()
+        elif k == "enter":
+            self.enter()
+        elif ch == "?":
+            self.push_screen(
+                Menu(
+                    "ACMSCREENER · Keyboard guide",
+                    [
+                        "1–4     Screener / Watchlist / Reviews / Market",
+                        "↑ ↓     Move between symbols    J / K also work",
+                        "Space   Mark or unmark · Enter runs shown count",
+                        "Tab     Cycle selection actions / show inspector",
+                        "Enter   Open ticker or saved review",
+                        "← →     Review sections · PgUp/PgDn scroll",
+                        "/       Find ticker · inside a review ask Sol",
+                        "H       Report history    X   Cancel a queued job",
+                        "U       Request fresh review, even if cached",
+                        "W       Toggle watch    + Add ticker    N Note",
+                        "P       Presets    F Filters    R Refresh",
+                        "Esc     Back or clear    Q Quit",
+                        "Scores use reconstructed scales · see README",
+                        "Shorts are research only · borrow unverified",
+                    ],
+                )
+            )
+        elif k == "space":
+            self.toggle()
+        elif k in ("tab", "shift+tab"):
+            if self.marked:
+                self.mark_index = (self.mark_index + (1 if k == "tab" else -1)) % 4
+                self.panel = self.size.width < 104 and self.mark_index != 0
+            elif not self.full:
+                self.panel = not self.panel
+        elif k in ("up", "k", "down", "j"):
+            self.move(1 if k in ("down", "j") else -1)
+        elif k in ("left", "right") and (self.full or self.page == 2) and s in self.reports:
+            self.tab = (self.tab + (1 if k == "right" else -1)) % 5
+            if self.size.width < 104:
+                self.full = True
+        elif k in ("pagedown", "pageup"):
+            if self.scroll.display:
+                self.scroll.scroll_relative(
+                    y=(self.scroll.size.height - 2) * (1 if k == "pagedown" else -1), animate=False
+                )
+            else:
+                self.move((self.size.height - 7) * (1 if k == "pagedown" else -1))
+        elif k == "x":
+            self.manage_jobs()
+        elif k == "r":
+            self.refresh_scan()
+        elif self.marked:
+            return
+        elif k == "u" and s and self.page != 3:
+            self.push_screen(
+                Menu(f"Fresh review · {s}", ["Cancel", "Run 1 Sol Medium request"]),
+                lambda i: self.enqueue([s]) if i == 1 else None,
+            )
+        elif k == "h" and s:
+            self.history_menu()
+        elif ch == "/":
+            if self.full and s in self.reports:
+                self.ask()
+            else:
+                self.push_screen(
+                    Prompt("Filter by ticker", self.search[self.page], "Type part of a symbol"),
+                    self.search_changed,
+                )
+        elif ch == "+" or k == "insert":
+            self.push_screen(Prompt("Add to watchlist", hint="Ticker"), self.add_symbol)
+        elif k == "w" and s:
+            if s in self.watch:
+                del self.watch[s]
+            else:
+                self.watch[s] = ""
+            self.save_watch()
+        elif k == "n" and s:
+            self.push_screen(
+                Prompt("Watchlist note · " + s, self.watch.get(s, "")), lambda v: self.note(s, v)
+            )
+        elif k == "p" and self.page == 0:
+            names = list(self.presets)
+            self.push_screen(
+                Menu("SCREEN PRESETS", names),
+                lambda i: (
+                    self.filter_changed(dict(self.presets[names[i]], name=names[i]))
+                    if i is not None
+                    else None
+                ),
+            )
+        elif k == "f" and self.page == 0:
+            self.push_screen(Filters(self.filters), self.filter_changed)
+        elif k == "f" and self.page == 2:
+            self.push_screen(
+                Menu("REVIEW FILTER", ["All", "Unread", "Advance", "Watch", "Reject"]),
+                self.filter_reports,
+            )
+        else:
+            return
+        event.stop()
+        event.prevent_default()
+        self.draw()
+
+    def action_quit(self):
+        if self.running or self.jobs:
+            self.push_screen(
+                Menu("Research active", ["Continue working", "Cancel research and quit"]),
+                lambda i: self.exit() if i == 1 else None,
+            )
+        else:
+            self.exit()
+
+    async def on_unmount(self):
+        active = [t for t in (self.refresh_task, self.runner, self.watch_task) if t and not t.done()]
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+        await self.market.client.aclose()
+        self.store.db.close()

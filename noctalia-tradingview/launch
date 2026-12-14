@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+launcher=$(readlink -f -- "$0")
+project=${launcher%/*}
+python3 "$project/build.py"
+exec "$HOME/.cache/noctalia-tradingview/app/tradingview" "$@"

@@ -6,3 +6,8 @@ __pycache__/
 # The original workspace-specific runners depend on unrecovered shared modules.
 research/cross_market_zones.py
 research/opening_inventory_zones.py
+
+# Companion app dependencies and local credentials
+*.egg-info/
+.ruff_cache/
+.env

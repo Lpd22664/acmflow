@@ -11,6 +11,11 @@ ACMFlow V2 is a TradingView Pine Script v6 reaction map for discretionary market
 
 The indicator separates detection, scoring and rendering; uses confirmed bars and causal higher-timeframe handling; caps chart objects; and keeps display toggles from changing model output. It supports auto/manual market modes for futures, ETFs, equities and crypto.
 
+## Companion apps
+
+- [ACMScreener](acmscreener/README.md) screens US equities in the terminal and supports optional Alpaca IEX prices and Codex reviews.
+- [Noctalia TradingView](noctalia-tradingview/DESKTOP.md) applies Noctalia colours to charts in a local copy of TradingView Desktop.
+
 ## Run the research tests
 
 Python 3.11+ is recommended.
